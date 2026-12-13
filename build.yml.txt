@@ -1,0 +1,2538 @@
+name: Build TurboDM APK
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          java-version: '17'
+          distribution: 'temurin'
+
+      - name: Set up Gradle 8.5
+        uses: gradle/actions/setup-gradle@v3
+        with:
+          gradle-version: '8.5'
+
+      - name: Create Gradle & Manifest files
+        run: |
+          mkdir -p app/src/main/java/com/turbodm/browser
+
+          cat << 'EOF' > settings.gradle.kts
+          pluginManagement {
+              repositories {
+                  google()
+                  mavenCentral()
+                  gradlePluginPortal()
+              }
+          }
+          dependencyResolutionManagement {
+              repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
+              repositories {
+                  google()
+                  mavenCentral()
+              }
+          }
+          rootProject.name = "TurboDM"
+          include(":app")
+          EOF
+
+          cat << 'EOF' > build.gradle.kts
+          plugins {
+              id("com.android.application") version "8.2.2" apply false
+              id("org.jetbrains.kotlin.android") version "1.9.22" apply false
+          }
+          EOF
+
+          cat << 'EOF' > app/build.gradle.kts
+          plugins {
+              id("com.android.application")
+              id("org.jetbrains.kotlin.android")
+          }
+          android {
+              namespace = "com.turbodm.browser"
+              compileSdk = 34
+              defaultConfig {
+                  applicationId = "com.turbodm.browser"
+                  minSdk = 24
+                  targetSdk = 34
+                  versionCode = 2
+                  versionName = "2.0"
+              }
+              buildTypes {
+                  release {
+                      isMinifyEnabled = false
+                  }
+              }
+              compileOptions {
+                  sourceCompatibility = JavaVersion.VERSION_17
+                  targetCompatibility = JavaVersion.VERSION_17
+              }
+              kotlinOptions {
+                  jvmTarget = "17"
+              }
+          }
+          dependencies {
+              implementation("androidx.webkit:webkit:1.11.0")
+          }
+          EOF
+
+          cat << 'EOF' > gradle.properties
+          org.gradle.jvmargs=-Xmx2048m -Dfile.encoding=UTF-8
+          android.useAndroidX=true
+          kotlin.code.style=official
+          EOF
+
+          cat << 'EOF' > app/src/main/AndroidManifest.xml
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-permission android:name="android.permission.INTERNET" />
+              <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+              <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE" android:maxSdkVersion="28" />
+              <application
+                  android:label="TurboDM"
+                  android:usesCleartextTraffic="true"
+                  android:hardwareAccelerated="true"
+                  android:theme="@android:style/Theme.DeviceDefault.NoActionBar">
+                  <activity
+                      android:name=".MainActivity"
+                      android:exported="true"
+                      android:configChanges="orientation|screenSize|keyboardHidden">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+              </application>
+          </manifest>
+          EOF
+
+      - name: Create TurboDM Kotlin sources
+        run: |
+          PKG="app/src/main/java/com/turbodm/browser"
+
+          cat << 'EOF' > "$PKG/TurboNetworkSettings.kt"
+          package com.turbodm.browser
+
+          import android.app.Activity
+          import android.app.AlertDialog
+          import android.content.Context
+          import android.graphics.Color
+          import android.graphics.Typeface
+          import android.graphics.drawable.GradientDrawable
+          import android.view.Gravity
+          import android.view.View
+          import android.widget.CheckBox
+          import android.widget.EditText
+          import android.widget.LinearLayout
+          import android.widget.TextView
+          import android.widget.Toast
+          import androidx.webkit.ProxyConfig
+          import androidx.webkit.ProxyController
+          import androidx.webkit.WebViewFeature
+          import org.json.JSONObject
+          import java.net.HttpURLConnection
+          import java.net.URL
+          import java.net.URLEncoder
+          import java.util.concurrent.Executors
+
+          object TurboNetworkSettings {
+              const val DEFAULT_UA = "Mozilla/5.0 (Linux; Android 13; Mobile) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Mobile Safari/537.36"
+
+              private const val PREFS = "turbodm_net_prefs"
+              private const val K_PROXY = "manual_http_proxy"
+              private const val K_DOH = "standard_doh_enabled"
+              private val io = Executors.newSingleThreadExecutor()
+
+              fun getProxyString(ctx: Context?): String =
+                  ctx?.getSharedPreferences(PREFS, Context.MODE_PRIVATE)?.getString(K_PROXY, "").orEmpty().trim()
+
+              fun setProxyString(ctx: Context, raw: String) {
+                  ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().putString(K_PROXY, raw.trim()).apply()
+              }
+
+              fun isDoHEnabled(ctx: Context?): Boolean =
+                  ctx?.getSharedPreferences(PREFS, Context.MODE_PRIVATE)?.getBoolean(K_DOH, false) ?: false
+
+              fun setDoHEnabled(ctx: Context, enabled: Boolean) {
+                  ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().putBoolean(K_DOH, enabled).apply()
+              }
+
+              fun getProxySpec(ctx: Context?): Pair<String, Int>? {
+                  val raw = getProxyString(ctx).removePrefix("http://").removePrefix("https://").trim()
+                  if (!raw.contains(":")) return null
+                  val host = raw.substringBefore(':').trim()
+                  val port = raw.substringAfter(':').substringBefore('/').trim().toIntOrNull() ?: return null
+                  if (host.isBlank() || port !in 1..65535) return null
+                  return host to port
+              }
+
+              fun applyConfiguredProxy(ctx: Context) {
+                  val spec = getProxySpec(ctx)
+                  runCatching {
+                      if (WebViewFeature.isFeatureSupported(WebViewFeature.PROXY_OVERRIDE)) {
+                          if (spec != null) {
+                              val cfg = ProxyConfig.Builder()
+                                  .addProxyRule("http://${spec.first}:${spec.second}")
+                                  .addBypassRule("localhost")
+                                  .addBypassRule("127.0.0.1")
+                                  .build()
+                              ProxyController.getInstance().setProxyOverride(cfg, { it.run() }) {}
+                          } else {
+                              ProxyController.getInstance().clearProxyOverride({ it.run() }) {}
+                          }
+                      }
+                  }
+              }
+
+              fun resolveStandardDoH(host: String): String? = runCatching {
+                  val enc = URLEncoder.encode(host.trim(), "UTF-8")
+                  val conn = (URL("https://dns.google/resolve?name=$enc&type=A").openConnection() as HttpURLConnection).apply {
+                      connectTimeout = 3000
+                      readTimeout = 3000
+                      setRequestProperty("Accept", "application/dns-json")
+                  }
+                  if (conn.responseCode !in 200..299) return@runCatching null
+                  val ans = JSONObject(conn.inputStream.bufferedReader().use { it.readText() }).optJSONArray("Answer") ?: return@runCatching null
+                  for (i in 0 until ans.length()) {
+                      val item = ans.optJSONObject(i) ?: continue
+                      if (item.optInt("type") == 1) {
+                          val ip = item.optString("data", "").trim()
+                          if (ip.matches(Regex("^\\d+\\.\\d+\\.\\d+\\.\\d+$"))) return@runCatching ip
+                      }
+                  }
+                  null
+              }.getOrNull()
+
+              fun showSettingsDialog(activity: Activity) {
+                  val root = LinearLayout(activity).apply {
+                      orientation = LinearLayout.VERTICAL
+                      layoutDirection = View.LAYOUT_DIRECTION_RTL
+                      setPadding(dp(activity, 16), dp(activity, 16), dp(activity, 16), dp(activity, 14))
+                      background = GradientDrawable().apply { setColor(Color.parseColor("#181C24")); cornerRadius = dp(activity, 14).toFloat() }
+                  }
+                  root.addView(TextView(activity).apply {
+                      text = "⚙ إعدادات الشبكة والخصوصية"
+                      setTextColor(Color.WHITE); textSize = 16f; setTypeface(null, Typeface.BOLD)
+                  })
+                  root.addView(TextView(activity).apply {
+                      text = "أدخل عنوان بروكسي HTTP قياسي (اختياري) أو فعّل فحص DNS المشفّر القياسي:"
+                      setTextColor(Color.parseColor("#94A3B8")); textSize = 12f; setPadding(0, dp(activity, 4), 0, dp(activity, 10))
+                  })
+
+                  val proxyEt = EditText(activity).apply {
+                      hint = "مثال: 127.0.0.1:8080 (اتركه فارغاً للاتصال المباشر)"
+                      setText(getProxyString(activity))
+                      setTextColor(Color.WHITE); setHintTextColor(Color.GRAY); textSize = 13f
+                      setPadding(dp(activity, 10), dp(activity, 8), dp(activity, 10), dp(activity, 8))
+                      background = GradientDrawable().apply { setColor(Color.parseColor("#242B38")); cornerRadius = dp(activity, 8).toFloat() }
+                  }
+                  root.addView(proxyEt)
+
+                  val dohCb = CheckBox(activity).apply {
+                      text = "تفعيل التحقق القياسي عبر DNS-over-HTTPS (Google DoH)"
+                      isChecked = isDoHEnabled(activity)
+                      setTextColor(Color.WHITE); textSize = 12.5f
+                      setPadding(0, dp(activity, 8), 0, dp(activity, 6))
+                  }
+                  root.addView(dohCb)
+
+                  val statusTv = TextView(activity).apply {
+                      text = ""
+                      setTextColor(Color.parseColor("#60A5FA")); textSize = 11.5f
+                  }
+                  root.addView(statusTv)
+
+                  val dlg = AlertDialog.Builder(activity).setView(root).create()
+                  dlg.window?.setBackgroundDrawableResource(android.R.color.transparent)
+
+                  val row = LinearLayout(activity).apply {
+                      orientation = LinearLayout.HORIZONTAL; layoutDirection = View.LAYOUT_DIRECTION_RTL; setPadding(0, dp(activity, 10), 0, 0)
+                  }
+                  fun b(l: String, bg: String, f: () -> Unit) = TextView(activity).apply {
+                      text = l; setTextColor(Color.WHITE); textSize = 12.5f; setTypeface(null, Typeface.BOLD); gravity = Gravity.CENTER
+                      setPadding(dp(activity, 8), dp(activity, 9), dp(activity, 8), dp(activity, 9))
+                      background = GradientDrawable().apply { setColor(Color.parseColor(bg)); cornerRadius = dp(activity, 8).toFloat() }
+                      layoutParams = LinearLayout.LayoutParams(0, -2, 1f).apply { setMargins(dp(activity, 3), 0, dp(activity, 3), 0) }
+                      setOnClickListener { f() }
+                  }
+                  row.addView(b("حفظ", "#16A34A") {
+                      setProxyString(activity, proxyEt.text?.toString().orEmpty())
+                      setDoHEnabled(activity, dohCb.isChecked)
+                      applyConfiguredProxy(activity)
+                      Toast.makeText(activity, "تم حفظ إعدادات الشبكة", Toast.LENGTH_SHORT).show()
+                      dlg.dismiss()
+                  })
+                  row.addView(b("اختبار DNS", "#2563EB") {
+                      statusTv.text = "⏳ جاري الاختبار..."
+                      io.execute {
+                          val ip = resolveStandardDoH("example.com")
+                          activity.runOnUiThread {
+                              statusTv.text = if (ip != null) "✅ الاتصال سليم (example.com -> $ip)" else "❌ تعذر الوصول إلى خادم DNS"
+                          }
+                      }
+                  })
+                  row.addView(b("إغلاق", "#374151") { dlg.dismiss() })
+                  root.addView(row)
+                  dlg.show()
+              }
+
+              private fun dp(a: Activity, v: Int): Int = (v * a.resources.displayMetrics.density).toInt()
+          }
+          EOF
+
+          cat << 'EOF' > "$PKG/TurboDuplicateDetector.kt"
+          package com.turbodm.browser
+
+          import android.app.Activity
+          import android.app.AlertDialog
+          import android.content.Context
+          import android.graphics.Color
+          import android.graphics.Typeface
+          import android.graphics.drawable.GradientDrawable
+          import android.text.TextUtils
+          import android.view.Gravity
+          import android.view.View
+          import android.widget.LinearLayout
+          import android.widget.ScrollView
+          import android.widget.TextView
+          import android.widget.Toast
+          import org.json.JSONArray
+          import org.json.JSONObject
+          import java.io.File
+          import java.util.concurrent.CopyOnWriteArrayList
+
+          object TurboDuplicateDetector {
+              data class DupRecord(
+                  val id: String,
+                  val url: String,
+                  val title: String,
+                  val fileSize: Long = -1L,
+                  val headHash: String = "",
+                  val watched: Boolean = false,
+                  val downloaded: Boolean = false,
+                  val timestamp: Long = System.currentTimeMillis()
+              )
+
+              private const val DB_FILE = "turbodm_local_history_v1.json"
+              private val records = CopyOnWriteArrayList<DupRecord>()
+              @Volatile private var initialized = false
+              @Volatile private var appCtx: Context? = null
+
+              fun init(ctx: Context) {
+                  appCtx = ctx.applicationContext
+                  if (!initialized) {
+                      initialized = true
+                      loadDb(ctx.applicationContext)
+                  }
+              }
+
+              fun normalizeUrlKey(raw: String): String =
+                  raw.trim().lowercase().substringBefore('#').trimEnd('/')
+
+              fun findMatchByUrl(url: String): DupRecord? {
+                  val k = normalizeUrlKey(url)
+                  if (k.isBlank()) return null
+                  return records.firstOrNull { it.id == k }
+              }
+
+              fun findDuplicateByFileHead(fileSize: Long, headHash: String): DupRecord? {
+                  if (headHash.isBlank()) return null
+                  return records.firstOrNull { r ->
+                      r.headHash.equals(headHash, ignoreCase = true) &&
+                          (fileSize <= 0L || r.fileSize <= 0L || r.fileSize == fileSize)
+                  }
+              }
+
+              fun recordVisited(url: String, title: String) {
+                  if (url.isBlank()) return
+                  val key = normalizeUrlKey(url)
+                  val idx = records.indexOfFirst { it.id == key }
+                  if (idx >= 0) {
+                      val old = records[idx]
+                      records[idx] = old.copy(title = title.ifBlank { old.title }, watched = true, timestamp = System.currentTimeMillis())
+                  } else {
+                      records.add(0, DupRecord(id = key, url = url, title = title.ifBlank { url }, watched = true))
+                      if (records.size > 1000) records.removeAt(records.size - 1)
+                  }
+                  saveDb()
+              }
+
+              fun recordDownloaded(fileName: String, url: String, fileSize: Long, headHash: String) {
+                  val key = normalizeUrlKey(url.ifBlank { fileName })
+                  val idx = records.indexOfFirst { it.id == key || (headHash.isNotBlank() && it.headHash == headHash) }
+                  if (idx >= 0) {
+                      val old = records[idx]
+                      records[idx] = old.copy(
+                          title = fileName.ifBlank { old.title },
+                          fileSize = if (fileSize > 0L) fileSize else old.fileSize,
+                          headHash = headHash.ifBlank { old.headHash },
+                          downloaded = true,
+                          timestamp = System.currentTimeMillis()
+                      )
+                  } else {
+                      records.add(0, DupRecord(id = key, url = url, title = fileName, fileSize = fileSize, headHash = headHash, downloaded = true))
+                      if (records.size > 1000) records.removeAt(records.size - 1)
+                  }
+                  saveDb()
+              }
+
+              fun clearAll() {
+                  records.clear()
+                  saveDb()
+              }
+
+              private fun saveDb() {
+                  val ctx = appCtx ?: return
+                  runCatching {
+                      val arr = JSONArray()
+                      for (r in records) {
+                          arr.put(JSONObject()
+                              .put("id", r.id)
+                              .put("url", r.url)
+                              .put("t", r.title)
+                              .put("sz", r.fileSize)
+                              .put("hh", r.headHash)
+                              .put("w", r.watched)
+                              .put("dl", r.downloaded)
+                              .put("ts", r.timestamp))
+                      }
+                      File(ctx.filesDir, DB_FILE).writeText(arr.toString())
+                  }
+              }
+
+              private fun loadDb(ctx: Context) {
+                  runCatching {
+                      val f = File(ctx.filesDir, DB_FILE)
+                      if (!f.exists()) return
+                      val arr = JSONArray(f.readText())
+                      records.clear()
+                      for (i in 0 until arr.length()) {
+                          val o = arr.optJSONObject(i) ?: continue
+                          records.add(DupRecord(
+                              id = o.optString("id"),
+                              url = o.optString("url"),
+                              title = o.optString("t"),
+                              fileSize = o.optLong("sz", -1L),
+                              headHash = o.optString("hh"),
+                              watched = o.optBoolean("w"),
+                              downloaded = o.optBoolean("dl"),
+                              timestamp = o.optLong("ts")
+                          ))
+                      }
+                  }
+              }
+
+              fun showHistoryDialog(activity: Activity) {
+                  init(activity)
+                  val root = LinearLayout(activity).apply {
+                      orientation = LinearLayout.VERTICAL; layoutDirection = View.LAYOUT_DIRECTION_RTL
+                      setPadding(dp(activity, 14), dp(activity, 14), dp(activity, 14), dp(activity, 12))
+                      background = GradientDrawable().apply { setColor(Color.parseColor("#11151E")); cornerRadius = dp(activity, 16).toFloat() }
+                  }
+                  root.addView(TextView(activity).apply {
+                      text = "🔁 سجل الملفات والروابط المحفوظة (${records.size})"
+                      setTextColor(Color.WHITE); textSize = 15.5f; setTypeface(null, Typeface.BOLD)
+                  })
+                  root.addView(TextView(activity).apply {
+                      text = "يقارن حجم الملف وبصمة SHA-256 المحلية لتنبيهك قبل تحميل نفس الملف مرتين."
+                      setTextColor(Color.parseColor("#94A3B8")); textSize = 11.5f; setPadding(0, dp(activity, 4), 0, dp(activity, 8))
+                  })
+
+                  val listBox = LinearLayout(activity).apply { orientation = LinearLayout.VERTICAL }
+                  if (records.isEmpty()) {
+                      listBox.addView(TextView(activity).apply {
+                          text = "السجل فارغ حالياً."
+                          setTextColor(Color.parseColor("#94A3B8")); gravity = Gravity.CENTER; setPadding(0, dp(activity, 30), 0, dp(activity, 30))
+                      })
+                  } else {
+                      records.take(60).forEach { r ->
+                          val info = buildString {
+                              if (r.downloaded) append("📥 محمّل ")
+                              if (r.watched) append("👁️ تمت زيارته ")
+                              if (r.fileSize > 0L) append("• ${TurboProDownloadManager.formatBytes(r.fileSize)}")
+                          }
+                          listBox.addView(LinearLayout(activity).apply {
+                              orientation = LinearLayout.VERTICAL
+                              setPadding(dp(activity, 8), dp(activity, 7), dp(activity, 8), dp(activity, 7))
+                              background = GradientDrawable().apply { setColor(Color.parseColor("#1B212E")); cornerRadius = dp(activity, 8).toFloat() }
+                              layoutParams = LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(activity, 6) }
+                              addView(TextView(activity).apply { text = r.title; setTextColor(Color.WHITE); textSize = 12.5f; maxLines = 1; ellipsize = TextUtils.TruncateAt.END })
+                              addView(TextView(activity).apply { text = info.ifBlank { r.url }; setTextColor(Color.parseColor("#60A5FA")); textSize = 11f })
+                          })
+                      }
+                  }
+                  root.addView(ScrollView(activity).apply { layoutParams = LinearLayout.LayoutParams(-1, dp(activity, 320)); addView(listBox) })
+
+                  val dlg = AlertDialog.Builder(activity).setView(root).create(); dlg.window?.setBackgroundDrawableResource(android.R.color.transparent)
+                  val row = LinearLayout(activity).apply { orientation = LinearLayout.HORIZONTAL; layoutDirection = View.LAYOUT_DIRECTION_RTL; setPadding(0, dp(activity, 10), 0, 0) }
+                  fun b(l: String, bg: String, f: () -> Unit) = TextView(activity).apply {
+                      text = l; setTextColor(Color.WHITE); textSize = 12.5f; setTypeface(null, Typeface.BOLD); gravity = Gravity.CENTER
+                      setPadding(dp(activity, 8), dp(activity, 9), dp(activity, 8), dp(activity, 9))
+                      background = GradientDrawable().apply { setColor(Color.parseColor(bg)); cornerRadius = dp(activity, 8).toFloat() }
+                      layoutParams = LinearLayout.LayoutParams(0, -2, 1f).apply { setMargins(dp(activity, 3), 0, dp(activity, 3), 0) }
+                      setOnClickListener { f() }
+                  }
+                  row.addView(b("🗑 مسح السجل", "#7F1D1D") { clearAll(); Toast.makeText(activity, "تم مسح السجل", Toast.LENGTH_SHORT).show(); dlg.dismiss() })
+                  row.addView(b("إغلاق", "#374151") { dlg.dismiss() })
+                  root.addView(row); dlg.show()
+              }
+
+              private fun dp(a: Activity, v: Int): Int = (v * a.resources.displayMetrics.density).toInt()
+          }
+          EOF
+
+          cat << 'EOF' > "$PKG/TurboProDownloadManager.kt"
+          package com.turbodm.browser
+
+          import android.app.Activity
+          import android.app.AlertDialog
+          import android.content.ContentValues
+          import android.content.Context
+          import android.content.Intent
+          import android.graphics.Color
+          import android.graphics.Typeface
+          import android.graphics.drawable.GradientDrawable
+          import android.net.Uri
+          import android.os.Build
+          import android.os.Environment
+          import android.os.Handler
+          import android.os.Looper
+          import android.provider.MediaStore
+          import android.text.InputType
+          import android.text.TextUtils
+          import android.view.Gravity
+          import android.view.View
+          import android.view.ViewGroup
+          import android.webkit.CookieManager
+          import android.widget.EditText
+          import android.widget.LinearLayout
+          import android.widget.ProgressBar
+          import android.widget.ScrollView
+          import android.widget.TextView
+          import android.widget.Toast
+          import org.json.JSONArray
+          import org.json.JSONObject
+          import java.io.File
+          import java.io.RandomAccessFile
+          import java.net.HttpURLConnection
+          import java.net.InetSocketAddress
+          import java.net.Proxy
+          import java.net.URL
+          import java.util.Locale
+          import java.util.UUID
+          import java.util.concurrent.ConcurrentHashMap
+          import java.util.concurrent.CopyOnWriteArrayList
+          import java.util.concurrent.Executors
+          import java.util.concurrent.atomic.AtomicBoolean
+          import java.util.concurrent.atomic.AtomicLong
+
+          object TurboProDownloadManager {
+              enum class Status { QUEUED, RUNNING, PAUSED, COMPLETED, FAILED }
+              enum class Priority(val level: Int, val label: String) {
+                  HIGH(3, "عالية"),
+                  NORMAL(2, "عادية"),
+                  LOW(1, "منخفضة")
+              }
+
+              data class DownloadTask(
+                  val id: String = UUID.randomUUID().toString(),
+                  var fileName: String,
+                  var url: String,
+                  val userAgent: String = "",
+                  val mimeType: String = "application/octet-stream",
+                  var saveDirPath: String,
+                  var threads: Int = 4,
+                  var priority: Priority = Priority.NORMAL,
+                  var speedLimitKbps: Int = 0,
+                  var totalBytes: Long = -1L,
+                  var downloadedBytes: Long = 0L,
+                  var speedBytesPerSec: Long = 0L,
+                  var status: Status = Status.QUEUED,
+                  var errorMessage: String = "",
+                  val createdAt: Long = System.currentTimeMillis()
+              )
+
+              private const val PREFS = "turbodm_dm_prefs"
+              private const val DB_FILE = "turbodm_downloads_v2.json"
+              private val tasks = CopyOnWriteArrayList<DownloadTask>()
+              private val activeFlags = ConcurrentHashMap<String, AtomicBoolean>()
+              private val ioPool = Executors.newCachedThreadPool()
+              private val scheduler = Executors.newSingleThreadExecutor()
+              private val mainH = Handler(Looper.getMainLooper())
+
+              @Volatile private var initialized = false
+              @Volatile private var appCtx: Context? = null
+              @Volatile var maxConcurrent: Int = 2
+              @Volatile var globalSpeedLimitKbps: Int = 0
+              @Volatile var autoStopDeadlineMs: Long = 0L
+              @Volatile var onBadgeUpdated: ((Int) -> Unit)? = null
+
+              fun init(ctx: Context) {
+                  appCtx = ctx.applicationContext
+                  TurboDuplicateDetector.init(ctx)
+                  if (!initialized) {
+                      initialized = true
+                      val sp = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+                      maxConcurrent = sp.getInt("max_concurrent", 2).coerceIn(1, 5)
+                      globalSpeedLimitKbps = sp.getInt("global_speed_kbps", 0).coerceAtLeast(0)
+                      loadTasks(ctx.applicationContext)
+                      startDispatcherLoop()
+                  }
+              }
+
+              fun defaultDownloadDir(ctx: Context): File {
+                  val sp = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+                  val saved = sp.getString("default_dir", "").orEmpty()
+                  if (saved.isNotBlank()) {
+                      val f = File(saved)
+                      if ((f.exists() && f.canWrite()) || f.mkdirs()) return f
+                  }
+                  if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
+                      val pub = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
+                      val sub = File(pub, "TurboDM")
+                      if ((sub.exists() && sub.canWrite()) || sub.mkdirs()) return sub
+                  }
+                  val appDl = ctx.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS) ?: ctx.filesDir
+                  val sub = File(appDl, "TurboDM")
+                  if (sub.exists() || sub.mkdirs()) return sub
+                  return appDl
+              }
+
+              fun setDefaultDownloadDir(ctx: Context, path: String) {
+                  ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().putString("default_dir", path).apply()
+              }
+
+              private fun exportToPublicDownloads(ctx: Context, sourceFile: File, mimeType: String) {
+                  if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return
+                  runCatching {
+                      val values = ContentValues().apply {
+                          put(MediaStore.Downloads.DISPLAY_NAME, sourceFile.name)
+                          put(MediaStore.Downloads.MIME_TYPE, mimeType.ifBlank { "application/octet-stream" })
+                          put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS + "/TurboDM")
+                          put(MediaStore.Downloads.IS_PENDING, 1)
+                      }
+                      val resolver = ctx.contentResolver
+                      val uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values) ?: return
+                      resolver.openOutputStream(uri)?.use { out ->
+                          sourceFile.inputStream().use { inp -> inp.copyTo(out) }
+                      }
+                      values.clear()
+                      values.put(MediaStore.Downloads.IS_PENDING, 0)
+                      resolver.update(uri, values, null, null)
+                  }
+              }
+
+              fun activeCount(): Int = tasks.count { it.status == Status.RUNNING || it.status == Status.QUEUED }
+
+              fun enqueue(
+                  ctx: Context,
+                  fileName: String,
+                  url: String,
+                  userAgent: String = "",
+                  mimeType: String = "application/octet-stream",
+                  saveDir: String? = null,
+                  threads: Int = 4,
+                  priority: Priority = Priority.NORMAL,
+                  speedLimitKbps: Int = 0
+              ): DownloadTask {
+                  init(ctx)
+                  val dir = saveDir?.takeIf { it.isNotBlank() } ?: defaultDownloadDir(ctx).absolutePath
+                  val cleanName = sanitizeFileName(fileName.ifBlank { guessFileName(url) })
+                  val task = DownloadTask(
+                      fileName = cleanName,
+                      url = url.trim(),
+                      userAgent = userAgent.ifBlank { TurboNetworkSettings.DEFAULT_UA },
+                      mimeType = mimeType,
+                      saveDirPath = dir,
+                      threads = threads.coerceIn(1, 16),
+                      priority = priority,
+                      speedLimitKbps = speedLimitKbps.coerceAtLeast(0),
+                      status = Status.QUEUED
+                  )
+                  tasks.add(0, task)
+                  saveTasks()
+                  notifyBadge()
+                  return task
+              }
+
+              fun pauseTask(id: String) {
+                  activeFlags[id]?.set(false)
+                  tasks.firstOrNull { it.id == id }?.let {
+                      if (it.status == Status.RUNNING || it.status == Status.QUEUED) {
+                          it.status = Status.PAUSED
+                          it.speedBytesPerSec = 0L
+                          saveTasks()
+                          notifyBadge()
+                      }
+                  }
+              }
+
+              fun resumeTask(id: String) {
+                  tasks.firstOrNull { it.id == id }?.let {
+                      if (it.status == Status.PAUSED || it.status == Status.FAILED) {
+                          it.status = Status.QUEUED
+                          it.errorMessage = ""
+                          saveTasks()
+                          notifyBadge()
+                      }
+                  }
+              }
+
+              fun pauseAll() {
+                  tasks.forEach { if (it.status == Status.RUNNING || it.status == Status.QUEUED) pauseTask(it.id) }
+              }
+
+              fun resumeAll() {
+                  tasks.forEach { if (it.status == Status.PAUSED || it.status == Status.FAILED) resumeTask(it.id) }
+              }
+
+              fun removeTask(id: String, deleteFile: Boolean = false) {
+                  activeFlags[id]?.set(false)
+                  val t = tasks.firstOrNull { it.id == id } ?: return
+                  tasks.remove(t)
+                  if (deleteFile) {
+                      runCatching { File(t.saveDirPath, t.fileName).delete() }
+                      runCatching { File(t.saveDirPath, "${t.fileName}.part").delete() }
+                  }
+                  saveTasks()
+                  notifyBadge()
+              }
+
+              private fun startDispatcherLoop() {
+                  scheduler.execute {
+                      while (true) {
+                          try {
+                              if (autoStopDeadlineMs > 0L && System.currentTimeMillis() >= autoStopDeadlineMs) {
+                                  autoStopDeadlineMs = 0L
+                                  pauseAll()
+                                  mainH.post {
+                                      appCtx?.let { Toast.makeText(it, "⏱ انتهى مؤقت الإيقاف — تم إيقاف التحميلات مؤقتاً", Toast.LENGTH_LONG).show() }
+                                  }
+                              }
+                              val runningCnt = tasks.count { it.status == Status.RUNNING }
+                              if (runningCnt < maxConcurrent) {
+                                  val next = tasks
+                                      .filter { it.status == Status.QUEUED }
+                                      .maxWithOrNull(compareBy<DownloadTask> { it.priority.level }.thenBy { -it.createdAt })
+                                  if (next != null) {
+                                      launchWorker(next)
+                                  }
+                              }
+                              Thread.sleep(500L)
+                          } catch (_: Throwable) {}
+                      }
+                  }
+              }
+
+              private fun launchWorker(task: DownloadTask) {
+                  task.status = Status.RUNNING
+                  task.errorMessage = ""
+                  val runFlag = AtomicBoolean(true)
+                  activeFlags[task.id] = runFlag
+                  notifyBadge()
+
+                  ioPool.execute {
+                      try {
+                          val outDir = File(task.saveDirPath).apply { mkdirs() }
+                          val finalFile = uniqueTargetFile(outDir, task.fileName)
+                          val partFile = File(outDir, "${finalFile.name}.part")
+
+                          val headProbe = TurboLinkProbe.probeUrl(task.url, task.userAgent)
+                          if (!headProbe.isAlive) {
+                              throw IllegalStateException(headProbe.statusLabel)
+                          }
+                          if (headProbe.totalBytes > 0L) task.totalBytes = headProbe.totalBytes
+                          if (headProbe.headHash.isNotBlank()) {
+                              val dup = TurboDuplicateDetector.findDuplicateByFileHead(task.totalBytes, headProbe.headHash)
+                              if (dup != null) {
+                                  mainH.post {
+                                      appCtx?.let { Toast.makeText(it, "🔁 تنبيه: ملف مطابق حُمّل سابقاً (${dup.title})", Toast.LENGTH_LONG).show() }
+                                  }
+                              }
+                          }
+
+                          val existingLen = if (partFile.exists()) partFile.length() else 0L
+                          val canMulti = headProbe.acceptsRanges && task.totalBytes > 512_000L && task.threads > 1 && existingLen == 0L
+
+                          if (canMulti) {
+                              downloadSegmented(task, partFile, runFlag)
+                          } else {
+                              downloadSingleStream(task, partFile, existingLen, headProbe.acceptsRanges, runFlag)
+                          }
+
+                          if (!runFlag.get()) {
+                              task.speedBytesPerSec = 0L
+                              saveTasks()
+                              return@execute
+                          }
+
+                          if (partFile.exists()) {
+                              if (finalFile.exists()) finalFile.delete()
+                              partFile.renameTo(finalFile)
+                          }
+                          task.fileName = finalFile.name
+                          task.downloadedBytes = finalFile.length()
+                          if (task.totalBytes <= 0L) task.totalBytes = task.downloadedBytes
+                          task.speedBytesPerSec = 0L
+                          task.status = Status.COMPLETED
+                          appCtx?.let { exportToPublicDownloads(it, finalFile, task.mimeType) }
+                          TurboDuplicateDetector.recordDownloaded(finalFile.name, task.url, finalFile.length(), headProbe.headHash)
+                          saveTasks()
+                          notifyBadge()
+                          mainH.post {
+                              appCtx?.let { Toast.makeText(it, "✅ اكتمل التحميل وحُفظ في Downloads/TurboDM: ${finalFile.name}", Toast.LENGTH_SHORT).show() }
+                          }
+                      } catch (e: Throwable) {
+                          if (runFlag.get()) {
+                              task.status = Status.FAILED
+                              task.errorMessage = e.message ?: "خطأ في الاتصال"
+                              task.speedBytesPerSec = 0L
+                              saveTasks()
+                              notifyBadge()
+                          }
+                      } finally {
+                          activeFlags.remove(task.id)
+                      }
+                  }
+              }
+
+              private fun downloadSingleStream(
+                  task: DownloadTask,
+                  partFile: File,
+                  resumeOffset: Long,
+                  acceptsRanges: Boolean,
+                  runFlag: AtomicBoolean
+              ) {
+                  val conn = openConnection(task.url, task.userAgent)
+                  val useResume = resumeOffset > 0L && acceptsRanges
+                  if (useResume) {
+                      conn.setRequestProperty("Range", "bytes=$resumeOffset-")
+                  }
+                  val code = conn.responseCode
+                  if (code !in 200..299 && code != 206) {
+                      conn.disconnect()
+                      throw IllegalStateException("خطأ خادم HTTP $code")
+                  }
+                  val startPos = if (code == 206) resumeOffset else 0L
+                  if (task.totalBytes <= 0L) {
+                      val cl = conn.contentLengthLong
+                      if (cl > 0L) task.totalBytes = startPos + cl
+                  }
+                  task.downloadedBytes = startPos
+
+                  val raf = RandomAccessFile(partFile, "rw")
+                  raf.seek(startPos)
+                  if (startPos == 0L) raf.setLength(0L)
+
+                  val buf = ByteArray(32768)
+                  var lastTick = System.currentTimeMillis()
+                  var bytesSinceTick = 0L
+                  var windowBytes = 0L
+                  var windowStart = System.currentTimeMillis()
+
+                  conn.inputStream.use { inp ->
+                      raf.use { out ->
+                          while (runFlag.get()) {
+                              val n = inp.read(buf)
+                              if (n <= 0) break
+                              out.write(buf, 0, n)
+                              task.downloadedBytes += n
+                              bytesSinceTick += n
+                              windowBytes += n
+
+                              val now = System.currentTimeMillis()
+                              if (now - lastTick >= 700L) {
+                                  val dt = (now - lastTick).coerceAtLeast(1L)
+                                  task.speedBytesPerSec = (bytesSinceTick * 1000L) / dt
+                                  bytesSinceTick = 0L
+                                  lastTick = now
+                              }
+                              throttleIfNeeded(task, windowBytes, windowStart)?.let {
+                                  windowBytes = 0L
+                                  windowStart = System.currentTimeMillis()
+                              }
+                          }
+                      }
+                  }
+                  conn.disconnect()
+              }
+
+              private fun downloadSegmented(task: DownloadTask, partFile: File, runFlag: AtomicBoolean) {
+                  val total = task.totalBytes
+                  val nThreads = task.threads.coerceIn(2, 16)
+                  val chunk = total / nThreads
+                  RandomAccessFile(partFile, "rw").use { it.setLength(total) }
+
+                  val sharedDownloaded = AtomicLong(0L)
+                  val errorRef = java.util.concurrent.atomic.AtomicReference<Throwable?>(null)
+                  val workers = Executors.newFixedThreadPool(nThreads)
+
+                  val speedMonitor = ioPool.submit {
+                      var prev = 0L
+                      var prevTime = System.currentTimeMillis()
+                      while (runFlag.get() && errorRef.get() == null) {
+                          try { Thread.sleep(700L) } catch (_: InterruptedException) { break }
+                          val cur = sharedDownloaded.get()
+                          task.downloadedBytes = cur
+                          val now = System.currentTimeMillis()
+                          val dt = (now - prevTime).coerceAtLeast(1L)
+                          task.speedBytesPerSec = ((cur - prev).coerceAtLeast(0L) * 1000L) / dt
+                          prev = cur
+                          prevTime = now
+                          if (cur >= total) break
+                      }
+                  }
+
+                  try {
+                      val futures = (0 until nThreads).map { idx ->
+                          val start = idx * chunk
+                          val end = if (idx == nThreads - 1) total - 1L else (start + chunk - 1L)
+                          workers.submit {
+                              var pos = start
+                              var winBytes = 0L
+                              var winStart = System.currentTimeMillis()
+                              while (pos <= end && runFlag.get() && errorRef.get() == null) {
+                                  try {
+                                      val c = openConnection(task.url, task.userAgent)
+                                      c.setRequestProperty("Range", "bytes=$pos-$end")
+                                      val code = c.responseCode
+                                      if (code != 206 && code != 200) {
+                                          c.disconnect()
+                                          throw IllegalStateException("HTTP $code")
+                                      }
+                                      RandomAccessFile(partFile, "rw").use { raf ->
+                                          raf.seek(pos)
+                                          val buf = ByteArray(32768)
+                                          c.inputStream.use { inp ->
+                                              while (pos <= end && runFlag.get() && errorRef.get() == null) {
+                                                  val toRead = minOf(buf.size.toLong(), end - pos + 1L).toInt()
+                                                  val r = inp.read(buf, 0, toRead)
+                                                  if (r <= 0) break
+                                                  raf.write(buf, 0, r)
+                                                  pos += r
+                                                  sharedDownloaded.addAndGet(r.toLong())
+                                                  winBytes += r
+                                                  throttleIfNeeded(task, winBytes, winStart, nThreads)?.let {
+                                                      winBytes = 0L
+                                                      winStart = System.currentTimeMillis()
+                                                  }
+                                              }
+                                          }
+                                      }
+                                      c.disconnect()
+                                  } catch (t: Throwable) {
+                                      errorRef.compareAndSet(null, t)
+                                      break
+                                  }
+                              }
+                          }
+                      }
+                      futures.forEach { it.get() }
+                  } finally {
+                      speedMonitor.cancel(true)
+                      workers.shutdownNow()
+                  }
+                  errorRef.get()?.let { throw it }
+                  task.downloadedBytes = sharedDownloaded.get()
+              }
+
+              private fun throttleIfNeeded(task: DownloadTask, winBytes: Long, winStart: Long, divisor: Int = 1): Boolean? {
+                  val effLimit = listOf(task.speedLimitKbps, globalSpeedLimitKbps).filter { it > 0 }.minOrNull() ?: return null
+                  val perThreadBytesPerSec = ((effLimit * 1024L) / divisor.coerceAtLeast(1)).coerceAtLeast(4096L)
+                  val elapsed = (System.currentTimeMillis() - winStart).coerceAtLeast(1L)
+                  val expectedMs = (winBytes * 1000L) / perThreadBytesPerSec
+                  if (expectedMs > elapsed) {
+                      try { Thread.sleep((expectedMs - elapsed).coerceAtMost(1000L)) } catch (_: InterruptedException) {}
+                      return true
+                  }
+                  return if (elapsed >= 1000L) true else null
+              }
+
+              fun openConnection(urlStr: String, userAgent: String, timeoutMs: Int = 12000): HttpURLConnection {
+                  val u = URL(urlStr)
+                  val proxySpec = TurboNetworkSettings.getProxySpec(appCtx)
+                  val conn = if (proxySpec != null) {
+                      u.openConnection(Proxy(Proxy.Type.HTTP, InetSocketAddress(proxySpec.first, proxySpec.second))) as HttpURLConnection
+                  } else {
+                      u.openConnection() as HttpURLConnection
+                  }
+                  conn.connectTimeout = timeoutMs
+                  conn.readTimeout = timeoutMs
+                  conn.instanceFollowRedirects = true
+                  conn.setRequestProperty("User-Agent", userAgent.ifBlank { TurboNetworkSettings.DEFAULT_UA })
+                  runCatching { CookieManager.getInstance().getCookie(urlStr) }
+                      .getOrNull()?.takeIf { it.isNotBlank() }?.let { conn.setRequestProperty("Cookie", it) }
+                  return conn
+              }
+
+              private fun uniqueTargetFile(dir: File, desiredName: String): File {
+                  var f = File(dir, desiredName)
+                  if (!f.exists()) return f
+                  val base = desiredName.substringBeforeLast('.', desiredName)
+                  val ext = desiredName.substringAfterLast('.', "")
+                  var idx = 1
+                  while (f.exists() && idx < 500) {
+                      val cand = if (ext.isNotBlank()) "${base}_($idx).$ext" else "${base}_($idx)"
+                      f = File(dir, cand)
+                      idx++
+                  }
+                  return f
+              }
+
+              fun sanitizeFileName(raw: String): String =
+                  raw.replace(Regex("""[\\/:*?"<>|\r\n]"""), "_").trim().take(120).ifBlank { "download_${System.currentTimeMillis() % 10000}.bin" }
+
+              fun guessFileName(url: String): String =
+                  Uri.parse(url).lastPathSegment?.takeIf { it.isNotBlank() && it.length < 120 } ?: "file_${System.currentTimeMillis() % 10000}.bin"
+
+              fun formatBytes(bytes: Long): String {
+                  if (bytes < 0L) return "غير معروف"
+                  if (bytes < 1024L) return "$bytes B"
+                  val kb = bytes / 1024.0
+                  if (kb < 1024.0) return String.format(Locale.US, "%.1f KB", kb)
+                  val mb = kb / 1024.0
+                  if (mb < 1024.0) return String.format(Locale.US, "%.2f MB", mb)
+                  return String.format(Locale.US, "%.2f GB", mb / 1024.0)
+              }
+
+              private fun notifyBadge() {
+                  val cnt = activeCount()
+                  mainH.post { onBadgeUpdated?.invoke(cnt) }
+              }
+
+              private fun saveTasks() {
+                  val ctx = appCtx ?: return
+                  runCatching {
+                      val arr = JSONArray()
+                      for (t in tasks) {
+                          arr.put(JSONObject()
+                              .put("id", t.id)
+                              .put("fn", t.fileName)
+                              .put("url", t.url)
+                              .put("ua", t.userAgent)
+                              .put("mime", t.mimeType)
+                              .put("dir", t.saveDirPath)
+                              .put("th", t.threads)
+                              .put("pr", t.priority.name)
+                              .put("lim", t.speedLimitKbps)
+                              .put("tot", t.totalBytes)
+                              .put("dl", t.downloadedBytes)
+                              .put("st", if (t.status == Status.RUNNING) Status.PAUSED.name else t.status.name)
+                              .put("err", t.errorMessage)
+                              .put("ts", t.createdAt))
+                      }
+                      File(ctx.filesDir, DB_FILE).writeText(arr.toString())
+                  }
+              }
+
+              private fun loadTasks(ctx: Context) {
+                  runCatching {
+                      val f = File(ctx.filesDir, DB_FILE)
+                      if (!f.exists()) return
+                      val arr = JSONArray(f.readText())
+                      tasks.clear()
+                      for (i in 0 until arr.length()) {
+                          val o = arr.optJSONObject(i) ?: continue
+                          val st = runCatching { Status.valueOf(o.optString("st", "PAUSED")) }.getOrDefault(Status.PAUSED)
+                          val pr = runCatching { Priority.valueOf(o.optString("pr", "NORMAL")) }.getOrDefault(Priority.NORMAL)
+                          tasks.add(DownloadTask(
+                              id = o.optString("id", UUID.randomUUID().toString()),
+                              fileName = o.optString("fn", "file.bin"),
+                              url = o.optString("url", ""),
+                              userAgent = o.optString("ua", ""),
+                              mimeType = o.optString("mime", "application/octet-stream"),
+                              saveDirPath = o.optString("dir", defaultDownloadDir(ctx).absolutePath),
+                              threads = o.optInt("th", 4).coerceIn(1, 16),
+                              priority = pr,
+                              speedLimitKbps = o.optInt("lim", 0),
+                              totalBytes = o.optLong("tot", -1L),
+                              downloadedBytes = o.optLong("dl", 0L),
+                              status = if (st == Status.RUNNING) Status.PAUSED else st,
+                              errorMessage = o.optString("err", ""),
+                              createdAt = o.optLong("ts", System.currentTimeMillis())
+                          ))
+                      }
+                  }
+              }
+
+              fun showManagerDialog(activity: Activity) {
+                  init(activity)
+                  val root = LinearLayout(activity).apply {
+                      orientation = LinearLayout.VERTICAL
+                      layoutDirection = View.LAYOUT_DIRECTION_RTL
+                      setPadding(dp(activity, 12), dp(activity, 12), dp(activity, 12), dp(activity, 10))
+                      background = GradientDrawable().apply {
+                          setColor(Color.parseColor("#11151E"))
+                          cornerRadius = dp(activity, 16).toFloat()
+                      }
+                  }
+
+                  val hdr = LinearLayout(activity).apply {
+                      orientation = LinearLayout.HORIZONTAL
+                      layoutDirection = View.LAYOUT_DIRECTION_RTL
+                      gravity = Gravity.CENTER_VERTICAL
+                  }
+                  val titleTv = TextView(activity).apply {
+                      text = "📥 مدير التحميلات الاحترافي (${tasks.size})"
+                      setTextColor(Color.WHITE)
+                      textSize = 15.5f
+                      setTypeface(null, Typeface.BOLD)
+                      layoutParams = LinearLayout.LayoutParams(0, -2, 1f)
+                  }
+                  val timerTv = TextView(activity).apply {
+                      text = ""
+                      setTextColor(Color.parseColor("#FBBF24"))
+                      textSize = 11f
+                      setPadding(0, 0, dp(activity, 6), 0)
+                  }
+                  val dlg = AlertDialog.Builder(activity).setView(root).create()
+                  dlg.window?.setBackgroundDrawableResource(android.R.color.transparent)
+                  hdr.addView(titleTv)
+                  hdr.addView(timerTv)
+                  hdr.addView(TextView(activity).apply {
+                      text = "✕"
+                      setTextColor(Color.WHITE)
+                      textSize = 14f
+                      setPadding(dp(activity, 9), dp(activity, 3), dp(activity, 9), dp(activity, 3))
+                      background = GradientDrawable().apply { setColor(Color.parseColor("#374151")); cornerRadius = dp(activity, 8).toFloat() }
+                      setOnClickListener { dlg.dismiss() }
+                  })
+                  root.addView(hdr)
+
+                  val ctrlRow = LinearLayout(activity).apply {
+                      orientation = LinearLayout.HORIZONTAL
+                      layoutDirection = View.LAYOUT_DIRECTION_RTL
+                      setPadding(0, dp(activity, 8), 0, dp(activity, 6))
+                  }
+                  fun topBtn(lbl: String, bg: String, f: () -> Unit) = TextView(activity).apply {
+                      text = lbl
+                      setTextColor(Color.WHITE)
+                      textSize = 11f
+                      setTypeface(null, Typeface.BOLD)
+                      gravity = Gravity.CENTER
+                      setPadding(dp(activity, 4), dp(activity, 7), dp(activity, 4), dp(activity, 7))
+                      background = GradientDrawable().apply { setColor(Color.parseColor(bg)); cornerRadius = dp(activity, 7).toFloat() }
+                      layoutParams = LinearLayout.LayoutParams(0, -2, 1f).apply { setMargins(dp(activity, 2), 0, dp(activity, 2), 0) }
+                      setOnClickListener { f() }
+                  }
+                  ctrlRow.addView(topBtn("+ رابط", "#2563EB") { showAddUrlDialog(activity) })
+                  ctrlRow.addView(topBtn("▶ الكل", "#16A34A") { resumeAll() })
+                  ctrlRow.addView(topBtn("⏸ الكل", "#B45309") { pauseAll() })
+                  ctrlRow.addView(topBtn("⏱ مؤقت", "#6D28D9") { showAutoStopTimerDialog(activity) })
+                  ctrlRow.addView(topBtn("⚙ عام", "#334155") { showGlobalSettingsDialog(activity) })
+                  root.addView(ctrlRow)
+
+                  val listBox = LinearLayout(activity).apply { orientation = LinearLayout.VERTICAL }
+                  root.addView(ScrollView(activity).apply {
+                      layoutParams = LinearLayout.LayoutParams(-1, dp(activity, 380))
+                      addView(listBox)
+                  })
+
+                  val alive = AtomicBoolean(true)
+                  fun renderList() {
+                      if (!alive.get() || !dlg.isShowing) return
+                      titleTv.text = "📥 مدير التحميلات (${tasks.size})"
+                      if (autoStopDeadlineMs > System.currentTimeMillis()) {
+                          val remMin = ((autoStopDeadlineMs - System.currentTimeMillis()) / 60000L) + 1
+                          timerTv.text = "⏱ إيقاف خلال ${remMin}د"
+                      } else {
+                          timerTv.text = ""
+                      }
+                      listBox.removeAllViews()
+                      if (tasks.isEmpty()) {
+                          listBox.addView(TextView(activity).apply {
+                              text = "لا توجد تحميلات حالياً.\nاضغط «+ رابط» لإضافة رابط مباشر أو حمّل أي ملف أثناء التصفح."
+                              setTextColor(Color.parseColor("#94A3B8"))
+                              textSize = 12.5f
+                              gravity = Gravity.CENTER
+                              setPadding(dp(activity, 12), dp(activity, 48), dp(activity, 12), dp(activity, 48))
+                          })
+                          return
+                      }
+                      for (t in tasks) {
+                          val card = LinearLayout(activity).apply {
+                              orientation = LinearLayout.VERTICAL
+                              setPadding(dp(activity, 9), dp(activity, 8), dp(activity, 9), dp(activity, 8))
+                              background = GradientDrawable().apply { setColor(Color.parseColor("#1B212E")); cornerRadius = dp(activity, 10).toFloat() }
+                              layoutParams = LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(activity, 6) }
+                          }
+                          val topLine = LinearLayout(activity).apply { orientation = LinearLayout.HORIZONTAL; layoutDirection = View.LAYOUT_DIRECTION_RTL }
+                          topLine.addView(TextView(activity).apply {
+                              text = t.fileName
+                              setTextColor(Color.WHITE)
+                              textSize = 12.5f
+                              setTypeface(null, Typeface.BOLD)
+                              maxLines = 1
+                              ellipsize = TextUtils.TruncateAt.MIDDLE
+                              layoutParams = LinearLayout.LayoutParams(0, -2, 1f)
+                          })
+                          val stBadge = when (t.status) {
+                              Status.RUNNING -> "⬇ نشط"
+                              Status.QUEUED -> "⏳ بالانتظار"
+                              Status.PAUSED -> "⏸ متوقف"
+                              Status.COMPLETED -> "✅ مكتمل"
+                              Status.FAILED -> "❌ فشل"
+                          }
+                          topLine.addView(TextView(activity).apply {
+                              text = stBadge
+                              setTextColor(Color.parseColor(when (t.status) {
+                                  Status.RUNNING -> "#4ADE80"
+                                  Status.COMPLETED -> "#38BDF8"
+                                  Status.FAILED -> "#FCA5A5"
+                                  else -> "#FDE68A"
+                              }))
+                              textSize = 11f
+                              setTypeface(null, Typeface.BOLD)
+                          })
+                          card.addView(topLine)
+
+                          val pct = if (t.totalBytes > 0L) ((t.downloadedBytes * 100L) / t.totalBytes).toInt().coerceIn(0, 100) else 0
+                          val pb = ProgressBar(activity, null, android.R.attr.progressBarStyleHorizontal).apply {
+                              max = 100
+                              progress = if (t.status == Status.COMPLETED) 100 else pct
+                              layoutParams = LinearLayout.LayoutParams(-1, dp(activity, 6)).apply { topMargin = dp(activity, 5); bottomMargin = dp(activity, 4) }
+                          }
+                          card.addView(pb)
+
+                          val speedStr = if (t.status == Status.RUNNING && t.speedBytesPerSec > 0L) " • ${formatBytes(t.speedBytesPerSec)}/s" else ""
+                          val limStr = if (t.speedLimitKbps > 0) " • حد ${t.speedLimitKbps}KB/s" else ""
+                          val infoLine = "${formatBytes(t.downloadedBytes)} / ${formatBytes(t.totalBytes)} ($pct%)$speedStr • ${t.threads} مسار • أولوية ${t.priority.label}$limStr"
+                          card.addView(TextView(activity).apply {
+                              text = if (t.status == Status.FAILED && t.errorMessage.isNotBlank()) "$infoLine\nالسبب: ${t.errorMessage}" else infoLine
+                              setTextColor(Color.parseColor("#94A3B8"))
+                              textSize = 10.5f
+                          })
+
+                          val actRow = LinearLayout(activity).apply {
+                              orientation = LinearLayout.HORIZONTAL
+                              layoutDirection = View.LAYOUT_DIRECTION_RTL
+                              setPadding(0, dp(activity, 6), 0, 0)
+                          }
+                          fun aBtn(l: String, bg: String, f: () -> Unit) = TextView(activity).apply {
+                              text = l; setTextColor(Color.WHITE); textSize = 11f; gravity = Gravity.CENTER
+                              setPadding(dp(activity, 6), dp(activity, 5), dp(activity, 6), dp(activity, 5))
+                              background = GradientDrawable().apply { setColor(Color.parseColor(bg)); cornerRadius = dp(activity, 6).toFloat() }
+                              layoutParams = LinearLayout.LayoutParams(0, -2, 1f).apply { setMargins(dp(activity, 2), 0, dp(activity, 2), 0) }
+                              setOnClickListener { f(); renderList() }
+                          }
+                          if (t.status == Status.RUNNING || t.status == Status.QUEUED) {
+                              actRow.addView(aBtn("⏸ إيقاف", "#B45309") { pauseTask(t.id) })
+                          } else if (t.status == Status.PAUSED || t.status == Status.FAILED) {
+                              actRow.addView(aBtn("▶ استئناف", "#16A34A") { resumeTask(t.id) })
+                          } else {
+                              actRow.addView(aBtn("📂 فتح التنزيلات", "#1D4ED8") {
+                                  runCatching {
+                                      val intent = Intent(android.app.DownloadManager.ACTION_VIEW_DOWNLOADS).apply {
+                                          addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                      }
+                                      activity.startActivity(intent)
+                                  }.onFailure {
+                                      Toast.makeText(activity, "تم الحفظ في: Downloads/TurboDM/${t.fileName}", Toast.LENGTH_LONG).show()
+                                  }
+                              })
+                          }
+                          actRow.addView(aBtn("⚙ تعديل", "#334155") { showTaskEditDialog(activity, t) })
+                          actRow.addView(aBtn("🗑 حذف", "#7F1D1D") { removeTask(t.id, deleteFile = false) })
+                          card.addView(actRow)
+                          listBox.addView(card)
+                      }
+                  }
+
+                  val ticker = object : Runnable {
+                      override fun run() {
+                          if (!alive.get() || !dlg.isShowing) return
+                          renderList()
+                          mainH.postDelayed(this, 1000L)
+                      }
+                  }
+                  dlg.setOnDismissListener { alive.set(false); mainH.removeCallbacks(ticker) }
+                  dlg.show()
+                  dlg.window?.setLayout((activity.resources.displayMetrics.widthPixels * 0.96).toInt(), ViewGroup.LayoutParams.WRAP_CONTENT)
+                  renderList()
+                  mainH.postDelayed(ticker, 1000L)
+              }
+
+              fun showAddUrlDialog(activity: Activity, prefillUrl: String = "", prefillName: String = "") {
+                  init(activity)
+                  val root = LinearLayout(activity).apply {
+                      orientation = LinearLayout.VERTICAL; layoutDirection = View.LAYOUT_DIRECTION_RTL
+                      setPadding(dp(activity, 14), dp(activity, 14), dp(activity, 14), dp(activity, 12))
+                      background = GradientDrawable().apply { setColor(Color.parseColor("#181C24")); cornerRadius = dp(activity, 14).toFloat() }
+                  }
+                  root.addView(TextView(activity).apply { text = "➕ إضافة رابط تحميل مباشر"; setTextColor(Color.WHITE); textSize = 15.5f; setTypeface(null, Typeface.BOLD) })
+                  val urlEt = EditText(activity).apply {
+                      hint = "https://example.com/file.zip"; setText(prefillUrl); setTextColor(Color.WHITE); setHintTextColor(Color.GRAY); textSize = 12.5f
+                      setPadding(dp(activity, 10), dp(activity, 8), dp(activity, 10), dp(activity, 8))
+                      background = GradientDrawable().apply { setColor(Color.parseColor("#242B38")); cornerRadius = dp(activity, 8).toFloat() }
+                      layoutParams = LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(activity, 8) }
+                  }
+                  val nameEt = EditText(activity).apply {
+                      hint = "اسم الملف (اختياري)"; setText(prefillName); setTextColor(Color.WHITE); setHintTextColor(Color.GRAY); textSize = 12.5f
+                      setPadding(dp(activity, 10), dp(activity, 8), dp(activity, 10), dp(activity, 8))
+                      background = GradientDrawable().apply { setColor(Color.parseColor("#242B38")); cornerRadius = dp(activity, 8).toFloat() }
+                      layoutParams = LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(activity, 6) }
+                  }
+                  val dirEt = EditText(activity).apply {
+                      hint = "مجلد الحفظ"; setText(defaultDownloadDir(activity).absolutePath); setTextColor(Color.WHITE); setHintTextColor(Color.GRAY); textSize = 12f
+                      setPadding(dp(activity, 10), dp(activity, 8), dp(activity, 10), dp(activity, 8))
+                      background = GradientDrawable().apply { setColor(Color.parseColor("#242B38")); cornerRadius = dp(activity, 8).toFloat() }
+                      layoutParams = LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(activity, 6) }
+                  }
+                  val threadsEt = EditText(activity).apply {
+                      hint = "عدد المسارات (1 - 16)"; setText("4"); inputType = InputType.TYPE_CLASS_NUMBER; setTextColor(Color.WHITE); textSize = 12.5f
+                      setPadding(dp(activity, 10), dp(activity, 8), dp(activity, 10), dp(activity, 8))
+                      background = GradientDrawable().apply { setColor(Color.parseColor("#242B38")); cornerRadius = dp(activity, 8).toFloat() }
+                      layoutParams = LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(activity, 6) }
+                  }
+                  root.addView(urlEt); root.addView(nameEt); root.addView(dirEt); root.addView(threadsEt)
+
+                  val dlg = AlertDialog.Builder(activity).setView(root).create()
+                  dlg.window?.setBackgroundDrawableResource(android.R.color.transparent)
+                  val row = LinearLayout(activity).apply { orientation = LinearLayout.HORIZONTAL; layoutDirection = View.LAYOUT_DIRECTION_RTL; setPadding(0, dp(activity, 10), 0, 0) }
+                  fun b(l: String, bg: String, f: () -> Unit) = TextView(activity).apply {
+                      text = l; setTextColor(Color.WHITE); textSize = 12.5f; setTypeface(null, Typeface.BOLD); gravity = Gravity.CENTER
+                      setPadding(dp(activity, 8), dp(activity, 9), dp(activity, 8), dp(activity, 9))
+                      background = GradientDrawable().apply { setColor(Color.parseColor(bg)); cornerRadius = dp(activity, 8).toFloat() }
+                      layoutParams = LinearLayout.LayoutParams(0, -2, 1f).apply { setMargins(dp(activity, 3), 0, dp(activity, 3), 0) }
+                      setOnClickListener { f() }
+                  }
+                  row.addView(b("بدء التحميل", "#16A34A") {
+                      val u = urlEt.text?.toString()?.trim().orEmpty()
+                      if (!u.startsWith("http")) { Toast.makeText(activity, "أدخل رابطاً يبدأ بـ http", Toast.LENGTH_SHORT).show(); return@b }
+                      val th = threadsEt.text?.toString()?.toIntOrNull()?.coerceIn(1, 16) ?: 4
+                      val dir = dirEt.text?.toString()?.trim().orEmpty()
+                      if (dir.isNotBlank()) setDefaultDownloadDir(activity, dir)
+                      enqueue(activity, nameEt.text?.toString().orEmpty(), u, saveDir = dir, threads = th)
+                      Toast.makeText(activity, "تمت إضافة الملف إلى قائمة التحميل", Toast.LENGTH_SHORT).show()
+                      dlg.dismiss()
+                  })
+                  row.addView(b("إلغاء", "#374151") { dlg.dismiss() })
+                  root.addView(row); dlg.show()
+              }
+
+              private fun showTaskEditDialog(activity: Activity, task: DownloadTask) {
+                  val root = LinearLayout(activity).apply {
+                      orientation = LinearLayout.VERTICAL; layoutDirection = View.LAYOUT_DIRECTION_RTL
+                      setPadding(dp(activity, 14), dp(activity, 14), dp(activity, 14), dp(activity, 12))
+                      background = GradientDrawable().apply { setColor(Color.parseColor("#181C24")); cornerRadius = dp(activity, 14).toFloat() }
+                  }
+                  root.addView(TextView(activity).apply { text = "⚙ تعديل خصائص الملف"; setTextColor(Color.WHITE); textSize = 15f; setTypeface(null, Typeface.BOLD) })
+                  var selPr = task.priority
+                  val prRow = LinearLayout(activity).apply { orientation = LinearLayout.HORIZONTAL; layoutDirection = View.LAYOUT_DIRECTION_RTL; setPadding(0, dp(activity, 8), 0, dp(activity, 6)) }
+                  val prBtns = mutableListOf<Pair<Priority, TextView>>()
+                  fun refPr() = prBtns.forEach { (p, tv) -> tv.background = GradientDrawable().apply { setColor(Color.parseColor(if (p == selPr) "#2563EB" else "#242B38")); cornerRadius = dp(activity, 7).toFloat() } }
+                  Priority.values().forEach { p ->
+                      val b = TextView(activity).apply {
+                          text = "أولوية ${p.label}"; setTextColor(Color.WHITE); textSize = 11.5f; gravity = Gravity.CENTER; setPadding(dp(activity, 4), dp(activity, 7), dp(activity, 4), dp(activity, 7))
+                          layoutParams = LinearLayout.LayoutParams(0, -2, 1f).apply { setMargins(dp(activity, 2), 0, dp(activity, 2), 0) }
+                          setOnClickListener { selPr = p; refPr() }
+                      }
+                      prBtns.add(p to b); prRow.addView(b)
+                  }
+                  refPr(); root.addView(prRow)
+
+                  val speedEt = EditText(activity).apply {
+                      hint = "حد السرعة بالكيلوبايت KB/s (0 = بلا حد)"; setText(task.speedLimitKbps.toString()); inputType = InputType.TYPE_CLASS_NUMBER
+                      setTextColor(Color.WHITE); setHintTextColor(Color.GRAY); textSize = 12.5f
+                      setPadding(dp(activity, 10), dp(activity, 8), dp(activity, 10), dp(activity, 8))
+                      background = GradientDrawable().apply { setColor(Color.parseColor("#242B38")); cornerRadius = dp(activity, 8).toFloat() }
+                      layoutParams = LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(activity, 4) }
+                  }
+                  val thEt = EditText(activity).apply {
+                      hint = "عدد المسارات/التقسيمات (1 - 16)"; setText(task.threads.toString()); inputType = InputType.TYPE_CLASS_NUMBER
+                      setTextColor(Color.WHITE); setHintTextColor(Color.GRAY); textSize = 12.5f
+                      setPadding(dp(activity, 10), dp(activity, 8), dp(activity, 10), dp(activity, 8))
+                      background = GradientDrawable().apply { setColor(Color.parseColor("#242B38")); cornerRadius = dp(activity, 8).toFloat() }
+                      layoutParams = LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(activity, 6) }
+                  }
+                  val dirEt = EditText(activity).apply {
+                      hint = "مجلد الحفظ"; setText(task.saveDirPath); setTextColor(Color.WHITE); setHintTextColor(Color.GRAY); textSize = 12f
+                      setPadding(dp(activity, 10), dp(activity, 8), dp(activity, 10), dp(activity, 8))
+                      background = GradientDrawable().apply { setColor(Color.parseColor("#242B38")); cornerRadius = dp(activity, 8).toFloat() }
+                      layoutParams = LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(activity, 6) }
+                  }
+                  root.addView(speedEt); root.addView(thEt); root.addView(dirEt)
+
+                  val dlg = AlertDialog.Builder(activity).setView(root).create(); dlg.window?.setBackgroundDrawableResource(android.R.color.transparent)
+                  val row = LinearLayout(activity).apply { orientation = LinearLayout.HORIZONTAL; layoutDirection = View.LAYOUT_DIRECTION_RTL; setPadding(0, dp(activity, 10), 0, 0) }
+                  fun b(l: String, bg: String, f: () -> Unit) = TextView(activity).apply {
+                      text = l; setTextColor(Color.WHITE); textSize = 12.5f; setTypeface(null, Typeface.BOLD); gravity = Gravity.CENTER
+                      setPadding(dp(activity, 8), dp(activity, 9), dp(activity, 8), dp(activity, 9))
+                      background = GradientDrawable().apply { setColor(Color.parseColor(bg)); cornerRadius = dp(activity, 8).toFloat() }
+                      layoutParams = LinearLayout.LayoutParams(0, -2, 1f).apply { setMargins(dp(activity, 3), 0, dp(activity, 3), 0) }
+                      setOnClickListener { f() }
+                  }
+                  row.addView(b("حفظ", "#16A34A") {
+                      task.priority = selPr
+                      task.speedLimitKbps = speedEt.text?.toString()?.toIntOrNull()?.coerceAtLeast(0) ?: 0
+                      task.threads = thEt.text?.toString()?.toIntOrNull()?.coerceIn(1, 16) ?: task.threads
+                      val nd = dirEt.text?.toString()?.trim().orEmpty()
+                      if (nd.isNotBlank()) task.saveDirPath = nd
+                      saveTasks()
+                      Toast.makeText(activity, "تم حفظ التعديلات", Toast.LENGTH_SHORT).show()
+                      dlg.dismiss()
+                  })
+                  row.addView(b("إلغاء", "#374151") { dlg.dismiss() })
+                  root.addView(row); dlg.show()
+              }
+
+              private fun showAutoStopTimerDialog(activity: Activity) {
+                  val opts = arrayOf("إيقاف المؤقت", "بعد 15 دقيقة", "بعد 30 دقيقة", "بعد 60 دقيقة", "بعد 120 دقيقة")
+                  val mins = intArrayOf(0, 15, 30, 60, 120)
+                  AlertDialog.Builder(activity)
+                      .setTitle("⏱ مؤقت الإيقاف التلقائي للتحميلات")
+                      .setItems(opts) { _, which ->
+                          val m = mins[which]
+                          autoStopDeadlineMs = if (m <= 0) 0L else System.currentTimeMillis() + m * 60_000L
+                          Toast.makeText(activity, if (m <= 0) "تم إلغاء المؤقت" else "سيتم إيقاف التحميلات بعد $m دقيقة", Toast.LENGTH_SHORT).show()
+                      }.show()
+              }
+
+              private fun showGlobalSettingsDialog(activity: Activity) {
+                  val root = LinearLayout(activity).apply {
+                      orientation = LinearLayout.VERTICAL; layoutDirection = View.LAYOUT_DIRECTION_RTL
+                      setPadding(dp(activity, 14), dp(activity, 14), dp(activity, 14), dp(activity, 12))
+                      background = GradientDrawable().apply { setColor(Color.parseColor("#181C24")); cornerRadius = dp(activity, 14).toFloat() }
+                  }
+                  root.addView(TextView(activity).apply { text = "⚙ إعدادات مدير التحميلات العامة"; setTextColor(Color.WHITE); textSize = 15f; setTypeface(null, Typeface.BOLD) })
+                  val concEt = EditText(activity).apply {
+                      hint = "عدد التحميلات المتزامنة (1 - 5)"; setText(maxConcurrent.toString()); inputType = InputType.TYPE_CLASS_NUMBER
+                      setTextColor(Color.WHITE); textSize = 12.5f; setPadding(dp(activity, 10), dp(activity, 8), dp(activity, 10), dp(activity, 8))
+                      background = GradientDrawable().apply { setColor(Color.parseColor("#242B38")); cornerRadius = dp(activity, 8).toFloat() }
+                      layoutParams = LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(activity, 8) }
+                  }
+                  val globSpEt = EditText(activity).apply {
+                      hint = "حد السرعة العام KB/s (0 = بلا حد)"; setText(globalSpeedLimitKbps.toString()); inputType = InputType.TYPE_CLASS_NUMBER
+                      setTextColor(Color.WHITE); textSize = 12.5f; setPadding(dp(activity, 10), dp(activity, 8), dp(activity, 10), dp(activity, 8))
+                      background = GradientDrawable().apply { setColor(Color.parseColor("#242B38")); cornerRadius = dp(activity, 8).toFloat() }
+                      layoutParams = LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(activity, 6) }
+                  }
+                  root.addView(concEt); root.addView(globSpEt)
+                  val dlg = AlertDialog.Builder(activity).setView(root).create(); dlg.window?.setBackgroundDrawableResource(android.R.color.transparent)
+                  val row = LinearLayout(activity).apply { orientation = LinearLayout.HORIZONTAL; layoutDirection = View.LAYOUT_DIRECTION_RTL; setPadding(0, dp(activity, 10), 0, 0) }
+                  fun b(l: String, bg: String, f: () -> Unit) = TextView(activity).apply {
+                      text = l; setTextColor(Color.WHITE); textSize = 12.5f; setTypeface(null, Typeface.BOLD); gravity = Gravity.CENTER
+                      setPadding(dp(activity, 8), dp(activity, 9), dp(activity, 8), dp(activity, 9))
+                      background = GradientDrawable().apply { setColor(Color.parseColor(bg)); cornerRadius = dp(activity, 8).toFloat() }
+                      layoutParams = LinearLayout.LayoutParams(0, -2, 1f).apply { setMargins(dp(activity, 3), 0, dp(activity, 3), 0) }
+                      setOnClickListener { f() }
+                  }
+                  row.addView(b("حفظ", "#16A34A") {
+                      maxConcurrent = concEt.text?.toString()?.toIntOrNull()?.coerceIn(1, 5) ?: 2
+                      globalSpeedLimitKbps = globSpEt.text?.toString()?.toIntOrNull()?.coerceAtLeast(0) ?: 0
+                      activity.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
+                          .putInt("max_concurrent", maxConcurrent)
+                          .putInt("global_speed_kbps", globalSpeedLimitKbps).apply()
+                      Toast.makeText(activity, "تم حفظ الإعدادات العامة", Toast.LENGTH_SHORT).show()
+                      dlg.dismiss()
+                  })
+                  row.addView(b("إلغاء", "#374151") { dlg.dismiss() })
+                  root.addView(row); dlg.show()
+              }
+
+              private fun dp(a: Activity, v: Int): Int = (v * a.resources.displayMetrics.density).toInt()
+          }
+          EOF
+
+          cat << 'EOF' > "$PKG/TurboLinkProbe.kt"
+          package com.turbodm.browser
+
+          import android.app.Activity
+          import android.app.AlertDialog
+          import android.graphics.Color
+          import android.graphics.Typeface
+          import android.graphics.drawable.GradientDrawable
+          import android.text.TextUtils
+          import android.view.Gravity
+          import android.view.View
+          import android.webkit.WebView
+          import android.widget.CheckBox
+          import android.widget.EditText
+          import android.widget.LinearLayout
+          import android.widget.ScrollView
+          import android.widget.TextView
+          import android.widget.Toast
+          import org.json.JSONArray
+          import java.security.MessageDigest
+          import java.util.concurrent.Executors
+
+          object TurboLinkProbe {
+              data class ProbeResult(
+                  val url: String,
+                  val finalUrl: String = "",
+                  val fileName: String = "",
+                  val totalBytes: Long = -1L,
+                  val acceptsRanges: Boolean = false,
+                  val headHash: String = "",
+                  val isAlive: Boolean = false,
+                  val statusLabel: String = ""
+              )
+
+              private val io = Executors.newFixedThreadPool(5)
+
+              fun probeUrl(rawUrl: String, userAgent: String = TurboNetworkSettings.DEFAULT_UA): ProbeResult = runCatching {
+                  val conn = TurboProDownloadManager.openConnection(rawUrl, userAgent, 9000)
+                  conn.requestMethod = "GET"
+                  conn.setRequestProperty("Range", "bytes=0-65535")
+                  val code = conn.responseCode
+                  val finalUrl = conn.url.toString()
+                  if (code !in 200..299 && code != 206) {
+                      conn.disconnect()
+                      return@runCatching ProbeResult(rawUrl, finalUrl, isAlive = false, statusLabel = "🔴 غير متاح (HTTP $code)")
+                  }
+                  val acceptsRanges = (code == 206) || conn.getHeaderField("Accept-Ranges").orEmpty().contains("bytes", ignoreCase = true)
+                  val totalBytes = if (code == 206) {
+                      conn.getHeaderField("Content-Range").orEmpty().substringAfter('/', "").trim().toLongOrNull() ?: -1L
+                  } else {
+                      conn.contentLengthLong
+                  }
+                  val disp = conn.getHeaderField("Content-Disposition").orEmpty()
+                  val fn = extractFilename(disp).ifBlank { TurboProDownloadManager.guessFileName(finalUrl) }
+
+                  val md = MessageDigest.getInstance("SHA-256")
+                  val buf = ByteArray(8192)
+                  var got = 0
+                  conn.inputStream.use { inp ->
+                      while (got < 65536) {
+                          val n = inp.read(buf, 0, minOf(buf.size, 65536 - got))
+                          if (n <= 0) break
+                          md.update(buf, 0, n)
+                          got += n
+                      }
+                  }
+                  conn.disconnect()
+                  val hash = if (got >= 512) md.digest().joinToString("") { "%02x".format(it) } else ""
+                  val szLabel = if (totalBytes > 0L) " • ${TurboProDownloadManager.formatBytes(totalBytes)}" else ""
+                  ProbeResult(
+                      url = rawUrl,
+                      finalUrl = finalUrl,
+                      fileName = fn,
+                      totalBytes = totalBytes,
+                      acceptsRanges = acceptsRanges,
+                      headHash = hash,
+                      isAlive = true,
+                      statusLabel = "🟢 شغّال (HTTP $code)$szLabel"
+                  )
+              }.getOrElse {
+                  ProbeResult(rawUrl, isAlive = false, statusLabel = "🔴 تعذر الاتصال: ${it.message?.take(40) ?: "خطأ"}")
+              }
+
+              private fun extractFilename(disp: String): String {
+                  val m = Regex("""filename\*?=(?:UTF-8''|")?([^";\r\n]+)""", RegexOption.IGNORE_CASE).find(disp)
+                  return m?.groupValues?.get(1)?.trim()?.trim('"').orEmpty()
+              }
+
+              fun showStandardLinkCheckerDialog(activity: Activity, prefill: String = "") {
+                  val root = LinearLayout(activity).apply {
+                      orientation = LinearLayout.VERTICAL; layoutDirection = View.LAYOUT_DIRECTION_RTL
+                      setPadding(dp(activity, 14), dp(activity, 14), dp(activity, 14), dp(activity, 12))
+                      background = GradientDrawable().apply { setColor(Color.parseColor("#11151E")); cornerRadius = dp(activity, 16).toFloat() }
+                  }
+                  root.addView(TextView(activity).apply { text = "🩺 فاحص الروابط المباشرة (HEAD / Range)"; setTextColor(Color.WHITE); textSize = 15.5f; setTypeface(null, Typeface.BOLD) })
+                  root.addView(TextView(activity).apply { text = "الصق رابطاً أو عدة روابط مباشرة (سطر لكل رابط) للتحقق من حالتها وحجمها قبل التحميل:"; setTextColor(Color.parseColor("#94A3B8")); textSize = 11.5f; setPadding(0, dp(activity, 4), 0, dp(activity, 8)) })
+
+                  val et = EditText(activity).apply {
+                      hint = "https://example.com/archive.zip\nhttps://example.com/document.pdf"
+                      setText(prefill); setTextColor(Color.WHITE); setHintTextColor(Color.GRAY); textSize = 12.5f; minLines = 3; maxLines = 6
+                      setPadding(dp(activity, 10), dp(activity, 8), dp(activity, 10), dp(activity, 8))
+                      background = GradientDrawable().apply { setColor(Color.parseColor("#1B2230")); cornerRadius = dp(activity, 9).toFloat() }
+                  }
+                  root.addView(et)
+
+                  val resultsBox = LinearLayout(activity).apply { orientation = LinearLayout.VERTICAL; setPadding(0, dp(activity, 8), 0, 0) }
+                  root.addView(ScrollView(activity).apply { layoutParams = LinearLayout.LayoutParams(-1, dp(activity, 250)); addView(resultsBox) })
+
+                  val dlg = AlertDialog.Builder(activity).setView(root).create(); dlg.window?.setBackgroundDrawableResource(android.R.color.transparent)
+                  val row = LinearLayout(activity).apply { orientation = LinearLayout.HORIZONTAL; layoutDirection = View.LAYOUT_DIRECTION_RTL; setPadding(0, dp(activity, 8), 0, 0) }
+                  fun btn(l: String, bg: String, f: () -> Unit) = TextView(activity).apply {
+                      text = l; setTextColor(Color.WHITE); textSize = 12.5f; setTypeface(null, Typeface.BOLD); gravity = Gravity.CENTER
+                      setPadding(dp(activity, 8), dp(activity, 9), dp(activity, 8), dp(activity, 9))
+                      background = GradientDrawable().apply { setColor(Color.parseColor(bg)); cornerRadius = dp(activity, 8).toFloat() }
+                      layoutParams = LinearLayout.LayoutParams(0, -2, 1f).apply { setMargins(dp(activity, 3), 0, dp(activity, 3), 0) }
+                      setOnClickListener { f() }
+                  }
+                  row.addView(btn("🔍 فحص الروابط", "#2563EB") {
+                      val urls = et.text?.toString().orEmpty().lines().map { it.trim() }.filter { it.startsWith("http") }.distinct()
+                      if (urls.isEmpty()) { Toast.makeText(activity, "أدخل رابطاً يبدأ بـ http", Toast.LENGTH_SHORT).show(); return@btn }
+                      resultsBox.removeAllViews()
+                      urls.forEach { u ->
+                          val card = LinearLayout(activity).apply {
+                              orientation = LinearLayout.VERTICAL; setPadding(dp(activity, 9), dp(activity, 7), dp(activity, 9), dp(activity, 7))
+                              background = GradientDrawable().apply { setColor(Color.parseColor("#1B212E")); cornerRadius = dp(activity, 9).toFloat() }
+                              layoutParams = LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(activity, 6) }
+                          }
+                          val tTv = TextView(activity).apply { text = u; setTextColor(Color.WHITE); textSize = 12f; maxLines = 1; ellipsize = TextUtils.TruncateAt.MIDDLE }
+                          val sTv = TextView(activity).apply { text = "⏳ جاري الفحص..."; setTextColor(Color.parseColor("#93C5FD")); textSize = 11.5f; setPadding(0, dp(activity, 3), 0, 0) }
+                          card.addView(tTv); card.addView(sTv); resultsBox.addView(card)
+
+                          io.execute {
+                              val res = probeUrl(u)
+                              activity.runOnUiThread {
+                                  if (!dlg.isShowing) return@runOnUiThread
+                                  if (res.fileName.isNotBlank()) tTv.text = res.fileName
+                                  sTv.text = res.statusLabel
+                                  sTv.setTextColor(Color.parseColor(if (res.isAlive) "#4ADE80" else "#FCA5A5"))
+                                  if (res.isAlive) {
+                                      card.addView(TextView(activity).apply {
+                                          text = "📥 إضافة إلى مدير التحميلات"
+                                          setTextColor(Color.WHITE); textSize = 11.5f; setTypeface(null, Typeface.BOLD); gravity = Gravity.CENTER
+                                          setPadding(dp(activity, 8), dp(activity, 6), dp(activity, 8), dp(activity, 6))
+                                          background = GradientDrawable().apply { setColor(Color.parseColor("#16A34A")); cornerRadius = dp(activity, 7).toFloat() }
+                                          layoutParams = LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(activity, 6) }
+                                          setOnClickListener {
+                                              TurboProDownloadManager.enqueue(activity, res.fileName, res.finalUrl.ifBlank { res.url })
+                                              Toast.makeText(activity, "تمت الإضافة إلى «📥 التحميلات»", Toast.LENGTH_SHORT).show()
+                                          }
+                                      })
+                                  }
+                              }
+                          }
+                      }
+                  })
+                  row.addView(btn("إغلاق", "#374151") { dlg.dismiss() })
+                  root.addView(row); dlg.show()
+              }
+
+              fun grabDirectFilesFromPage(activity: Activity, wv: WebView?) {
+                  val pageUrl = wv?.url.orEmpty()
+                  if (!pageUrl.startsWith("http")) {
+                      Toast.makeText(activity, "افتح صفحة ويب أولاً", Toast.LENGTH_SHORT).show()
+                      return
+                  }
+                  val js = """
+                      (function(){
+                        var seen={}, out=[];
+                        var exts=/\.(zip|rar|7z|tar|gz|pdf|epub|doc|docx|xls|xlsx|ppt|pptx|mp4|mkv|webm|mp3|m4a|wav|apk|iso|exe|msi|png|jpg|jpeg)(\?|$)/i;
+                        var links=document.querySelectorAll('a[href], video source[src], audio source[src]');
+                        for(var i=0;i<links.length;i++){
+                          var el=links[i];
+                          var u=el.href||el.src||'';
+                          if(!u || u.indexOf('http')!==0 || seen[u]) continue;
+                          if(!exts.test(u)) continue;
+                          seen[u]=1;
+                          var txt=(el.innerText||el.getAttribute('title')||el.getAttribute('download')||'').replace(/\s+/g,' ').trim();
+                          out.push({u:u, t:txt});
+                          if(out.length>=60) break;
+                        }
+                        return JSON.stringify(out);
+                      })();
+                  """.trimIndent()
+
+                  wv?.evaluateJavascript(js) { raw ->
+                      val found = mutableListOf<Pair<String, String>>()
+                      runCatching {
+                          val unesc = if (raw != null && raw.startsWith("\"") && raw.endsWith("\"")) {
+                              org.json.JSONTokener(raw).nextValue().toString()
+                          } else raw.orEmpty()
+                          val arr = JSONArray(unesc)
+                          for (i in 0 until arr.length()) {
+                              val o = arr.optJSONObject(i) ?: continue
+                              val u = o.optString("u", "")
+                              val t = o.optString("t", "").ifBlank { TurboProDownloadManager.guessFileName(u) }
+                              if (u.startsWith("http")) found.add(t to u)
+                          }
+                      }
+                      if (found.isEmpty()) {
+                          Toast.makeText(activity, "لم يتم العثور على روابط ملفات مباشرة ظاهرة في هذه الصفحة", Toast.LENGTH_LONG).show()
+                          return@evaluateJavascript
+                      }
+                      showBatchDirectFilesDialog(activity, found)
+                  }
+              }
+
+              private fun showBatchDirectFilesDialog(activity: Activity, files: List<Pair<String, String>>) {
+                  val root = LinearLayout(activity).apply {
+                      orientation = LinearLayout.VERTICAL; layoutDirection = View.LAYOUT_DIRECTION_RTL
+                      setPadding(dp(activity, 14), dp(activity, 14), dp(activity, 14), dp(activity, 12))
+                      background = GradientDrawable().apply { setColor(Color.parseColor("#11151E")); cornerRadius = dp(activity, 16).toFloat() }
+                  }
+                  root.addView(TextView(activity).apply { text = "📦 ملتقط الملفات المباشرة في الصفحة (${files.size})"; setTextColor(Color.WHITE); textSize = 15.5f; setTypeface(null, Typeface.BOLD) })
+                  val listBox = LinearLayout(activity).apply { orientation = LinearLayout.VERTICAL; setPadding(0, dp(activity, 8), 0, 0) }
+                  val checks = mutableListOf<Pair<Pair<String, String>, CheckBox>>()
+
+                  files.forEach { item ->
+                      val row = LinearLayout(activity).apply {
+                          orientation = LinearLayout.HORIZONTAL; layoutDirection = View.LAYOUT_DIRECTION_RTL; gravity = Gravity.CENTER_VERTICAL
+                          setPadding(dp(activity, 8), dp(activity, 6), dp(activity, 8), dp(activity, 6))
+                          background = GradientDrawable().apply { setColor(Color.parseColor("#1B212E")); cornerRadius = dp(activity, 8).toFloat() }
+                          layoutParams = LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(activity, 5) }
+                      }
+                      val cb = CheckBox(activity).apply { isChecked = true }
+                      val col = LinearLayout(activity).apply { orientation = LinearLayout.VERTICAL; layoutParams = LinearLayout.LayoutParams(0, -2, 1f) }
+                      col.addView(TextView(activity).apply { text = item.first; setTextColor(Color.WHITE); textSize = 12.5f; maxLines = 1; ellipsize = TextUtils.TruncateAt.END })
+                      col.addView(TextView(activity).apply { text = item.second; setTextColor(Color.parseColor("#93C5FD")); textSize = 10.5f; maxLines = 1; ellipsize = TextUtils.TruncateAt.MIDDLE })
+                      row.addView(cb); row.addView(col)
+                      row.setOnClickListener { cb.isChecked = !cb.isChecked }
+                      listBox.addView(row); checks.add(item to cb)
+                  }
+                  root.addView(ScrollView(activity).apply { layoutParams = LinearLayout.LayoutParams(-1, dp(activity, 330)); addView(listBox) })
+
+                  val dlg = AlertDialog.Builder(activity).setView(root).create(); dlg.window?.setBackgroundDrawableResource(android.R.color.transparent)
+                  val bar = LinearLayout(activity).apply { orientation = LinearLayout.HORIZONTAL; layoutDirection = View.LAYOUT_DIRECTION_RTL; setPadding(0, dp(activity, 10), 0, 0) }
+                  fun b(l: String, bg: String, f: () -> Unit) = TextView(activity).apply {
+                      text = l; setTextColor(Color.WHITE); textSize = 12.5f; setTypeface(null, Typeface.BOLD); gravity = Gravity.CENTER
+                      setPadding(dp(activity, 8), dp(activity, 9), dp(activity, 8), dp(activity, 9))
+                      background = GradientDrawable().apply { setColor(Color.parseColor(bg)); cornerRadius = dp(activity, 8).toFloat() }
+                      layoutParams = LinearLayout.LayoutParams(0, -2, 1f).apply { setMargins(dp(activity, 3), 0, dp(activity, 3), 0) }
+                      setOnClickListener { f() }
+                  }
+                  bar.addView(b("تحديد/إلغاء الكل", "#1E3A8A") {
+                      val all = checks.all { it.second.isChecked }
+                      checks.forEach { it.second.isChecked = !all }
+                  })
+                  bar.addView(b("تحميل المحدد", "#16A34A") {
+                      val sel = checks.filter { it.second.isChecked }.map { it.first }
+                      if (sel.isEmpty()) { Toast.makeText(activity, "اختر ملفاً واحداً على الأقل", Toast.LENGTH_SHORT).show(); return@b }
+                      sel.forEach { (fn, u) -> TurboProDownloadManager.enqueue(activity, fn, u) }
+                      Toast.makeText(activity, "✅ تمت إضافة ${sel.size} ملف إلى «📥 التحميلات»", Toast.LENGTH_LONG).show()
+                      dlg.dismiss()
+                  })
+                  bar.addView(b("إغلاق", "#374151") { dlg.dismiss() })
+                  root.addView(bar); dlg.show()
+              }
+
+              private fun dp(a: Activity, v: Int): Int = (v * a.resources.displayMetrics.density).toInt()
+          }
+          EOF
+
+          cat << 'EOF' > "$PKG/TurboSiteSearch.kt"
+          package com.turbodm.browser
+
+          import android.annotation.SuppressLint
+          import android.app.Activity
+          import android.app.AlertDialog
+          import android.graphics.Bitmap
+          import android.graphics.BitmapFactory
+          import android.graphics.Color
+          import android.graphics.Typeface
+          import android.graphics.drawable.GradientDrawable
+          import android.text.TextUtils
+          import android.util.LruCache
+          import android.view.Gravity
+          import android.view.MotionEvent
+          import android.view.View
+          import android.view.ViewGroup
+          import android.view.inputmethod.EditorInfo
+          import android.webkit.RenderProcessGoneDetail
+          import android.webkit.WebChromeClient
+          import android.webkit.WebSettings
+          import android.webkit.WebView
+          import android.webkit.WebViewClient
+          import android.widget.EditText
+          import android.widget.FrameLayout
+          import android.widget.ImageView
+          import android.widget.LinearLayout
+          import android.widget.ProgressBar
+          import android.widget.ScrollView
+          import android.widget.TextView
+          import android.widget.Toast
+          import org.json.JSONObject
+          import java.net.URL
+          import java.net.URLEncoder
+          import java.util.concurrent.Executors
+
+          object TurboSiteSearch {
+              enum class Kind { VIDEO, CHANNEL, CATEGORY_TAG }
+              data class SearchItem(
+                  val title: String,
+                  val url: String,
+                  val thumbUrl: String,
+                  val duration: String,
+                  val kind: Kind,
+                  var visitedBefore: Boolean = false
+              )
+
+              private val io = Executors.newFixedThreadPool(4)
+              private val thumbCache = LruCache<String, Bitmap>(40)
+              private var miniPipBox: View? = null
+              private var miniPipWv: WebView? = null
+
+              fun showSearchDialog(activity: Activity, currentUrl: String) {
+                  val baseHost = runCatching { URL(currentUrl).host.lowercase() }.getOrDefault("").ifBlank { "m.youtube.com" }
+                  val baseOrigin = runCatching { val u = URL(currentUrl); "${u.protocol}://${u.host}" }.getOrDefault("https://m.youtube.com")
+
+                  val root = LinearLayout(activity).apply {
+                      orientation = LinearLayout.VERTICAL
+                      layoutDirection = View.LAYOUT_DIRECTION_RTL
+                      setPadding(dp(activity, 12), dp(activity, 12), dp(activity, 12), dp(activity, 10))
+                      background = GradientDrawable().apply { setColor(Color.parseColor("#11151E")); cornerRadius = dp(activity, 16).toFloat() }
+                  }
+                  val hdr = LinearLayout(activity).apply {
+                      orientation = LinearLayout.HORIZONTAL; layoutDirection = View.LAYOUT_DIRECTION_RTL; gravity = Gravity.CENTER_VERTICAL
+                  }
+                  val titleTv = TextView(activity).apply {
+                      text = "🔍 البحث المتقدم في: ${baseHost.removePrefix("www.").removePrefix("m.")}"
+                      setTextColor(Color.WHITE); textSize = 14.5f; setTypeface(null, Typeface.BOLD); maxLines = 1; ellipsize = TextUtils.TruncateAt.END
+                      layoutParams = LinearLayout.LayoutParams(0, -2, 1f)
+                  }
+                  val dlg = AlertDialog.Builder(activity).setView(root).create(); dlg.window?.setBackgroundDrawableResource(android.R.color.transparent)
+                  hdr.addView(titleTv)
+                  hdr.addView(TextView(activity).apply {
+                      text = "✕"; setTextColor(Color.WHITE); textSize = 14f; setPadding(dp(activity, 9), dp(activity, 3), dp(activity, 9), dp(activity, 3))
+                      background = GradientDrawable().apply { setColor(Color.parseColor("#374151")); cornerRadius = dp(activity, 8).toFloat() }
+                      setOnClickListener { closeMiniPlayer(); dlg.dismiss() }
+                  })
+                  root.addView(hdr)
+
+                  val searchRow = LinearLayout(activity).apply {
+                      orientation = LinearLayout.HORIZONTAL; layoutDirection = View.LAYOUT_DIRECTION_RTL; setPadding(0, dp(activity, 8), 0, dp(activity, 6))
+                  }
+                  val queryEt = EditText(activity).apply {
+                      hint = "اكتب كلمة البحث (موضوع، قناة، تصنيف)..."
+                      setTextColor(Color.WHITE); setHintTextColor(Color.GRAY); textSize = 13f; setSingleLine(true); imeOptions = EditorInfo.IME_ACTION_SEARCH
+                      setPadding(dp(activity, 10), dp(activity, 8), dp(activity, 10), dp(activity, 8))
+                      background = GradientDrawable().apply { setColor(Color.parseColor("#1E2433")); cornerRadius = dp(activity, 9).toFloat(); setStroke(dp(activity, 1), Color.parseColor("#334155")) }
+                      layoutParams = LinearLayout.LayoutParams(0, -2, 1f).apply { marginEnd = dp(activity, 6) }
+                  }
+                  val goBtn = TextView(activity).apply {
+                      text = "بحث"; setTextColor(Color.WHITE); textSize = 13f; setTypeface(null, Typeface.BOLD); gravity = Gravity.CENTER
+                      setPadding(dp(activity, 14), dp(activity, 9), dp(activity, 14), dp(activity, 9))
+                      background = GradientDrawable().apply { setColor(Color.parseColor("#2563EB")); cornerRadius = dp(activity, 9).toFloat() }
+                  }
+                  searchRow.addView(queryEt); searchRow.addView(goBtn); root.addView(searchRow)
+
+                  var activeTab = "ALL"
+                  var hideVisited = false
+                  val tabsRow = LinearLayout(activity).apply { orientation = LinearLayout.HORIZONTAL; layoutDirection = View.LAYOUT_DIRECTION_RTL; setPadding(0, 0, 0, dp(activity, 6)) }
+                  val tabBtns = mutableListOf<Pair<String, TextView>>()
+                  val allResults = mutableListOf<SearchItem>()
+                  val listBox = LinearLayout(activity).apply { orientation = LinearLayout.VERTICAL }
+                  val statusTv = TextView(activity).apply {
+                      text = "بحث مرتّب وخالٍ من الروابط المكررة • معاينة في نافذة عائمة"
+                      setTextColor(Color.parseColor("#60A5FA")); textSize = 11f; setPadding(0, 0, 0, dp(activity, 6))
+                  }
+
+                  fun renderResults() {
+                      tabBtns.forEach { (k, tv) ->
+                          tv.background = GradientDrawable().apply { setColor(Color.parseColor(if (k == activeTab) "#2563EB" else "#1E2433")); cornerRadius = dp(activity, 7).toFloat() }
+                      }
+                      listBox.removeAllViews()
+                      val filtered = allResults.filter { item ->
+                          val tabOk = when (activeTab) {
+                              "VID" -> item.kind == Kind.VIDEO
+                              "CH" -> item.kind == Kind.CHANNEL
+                              "CAT" -> item.kind == Kind.CATEGORY_TAG
+                              else -> true
+                          }
+                          tabOk && (!hideVisited || !item.visitedBefore)
+                      }
+                      if (filtered.isEmpty()) {
+                          listBox.addView(TextView(activity).apply {
+                              text = if (allResults.isEmpty()) "اكتب كلمة البحث واضغط «بحث» لاستعراض النتائج." else "لا توجد نتائج مطابقة في هذا التبويب."
+                              setTextColor(Color.parseColor("#94A3B8")); textSize = 12.5f; gravity = Gravity.CENTER; setPadding(dp(activity, 12), dp(activity, 36), dp(activity, 12), dp(activity, 36))
+                          })
+                          return
+                      }
+                      filtered.forEach { item ->
+                          val card = LinearLayout(activity).apply {
+                              orientation = LinearLayout.HORIZONTAL; layoutDirection = View.LAYOUT_DIRECTION_RTL; gravity = Gravity.CENTER_VERTICAL
+                              setPadding(dp(activity, 7), dp(activity, 7), dp(activity, 7), dp(activity, 7))
+                              background = GradientDrawable().apply {
+                                  setColor(Color.parseColor(if (item.visitedBefore) "#251E2E" else "#1B212E")); cornerRadius = dp(activity, 10).toFloat()
+                              }
+                              layoutParams = LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(activity, 6) }
+                          }
+                          val iv = ImageView(activity).apply {
+                              scaleType = ImageView.ScaleType.CENTER_CROP
+                              background = GradientDrawable().apply { setColor(Color.parseColor("#0F131B")); cornerRadius = dp(activity, 6).toFloat() }
+                              clipToOutline = true
+                              layoutParams = LinearLayout.LayoutParams(dp(activity, 84), dp(activity, 52)).apply { marginEnd = dp(activity, 8) }
+                          }
+                          if (item.thumbUrl.startsWith("http")) loadThumb(activity, iv, item.thumbUrl)
+
+                          val col = LinearLayout(activity).apply { orientation = LinearLayout.VERTICAL; layoutParams = LinearLayout.LayoutParams(0, -2, 1f) }
+                          val badge = when (item.kind) { Kind.CHANNEL -> "📺 قناة"; Kind.CATEGORY_TAG -> "🏷 تصنيف/وسم"; else -> "🎞 فيديو" }
+                          val meta = listOf(badge, item.duration, if (item.visitedBefore) "👁️ زرته سابقاً" else "").filter { it.isNotBlank() }.joinToString(" • ")
+                          col.addView(TextView(activity).apply { text = item.title; setTextColor(Color.WHITE); textSize = 12.5f; setTypeface(null, Typeface.BOLD); maxLines = 2; ellipsize = TextUtils.TruncateAt.END })
+                          col.addView(TextView(activity).apply { text = meta; setTextColor(Color.parseColor("#93C5FD")); textSize = 10.5f; setPadding(0, dp(activity, 2), 0, dp(activity, 4)) })
+
+                          val actRow = LinearLayout(activity).apply { orientation = LinearLayout.HORIZONTAL; layoutDirection = View.LAYOUT_DIRECTION_RTL }
+                          fun sBtn(l: String, bg: String, f: () -> Unit) = TextView(activity).apply {
+                              text = l; setTextColor(Color.WHITE); textSize = 11f; setTypeface(null, Typeface.BOLD); gravity = Gravity.CENTER
+                              setPadding(dp(activity, 8), dp(activity, 5), dp(activity, 8), dp(activity, 5))
+                              background = GradientDrawable().apply { setColor(Color.parseColor(bg)); cornerRadius = dp(activity, 7).toFloat() }
+                              layoutParams = LinearLayout.LayoutParams(0, -2, 1f).apply { setMargins(dp(activity, 2), 0, dp(activity, 2), 0) }
+                              setOnClickListener { f() }
+                          }
+                          if (item.kind == Kind.VIDEO) {
+                              actRow.addView(sBtn("▶️ معاينة عائمة", "#7C3AED") { openFloatingPreview(activity, item.url, item.title) })
+                              actRow.addView(sBtn("🌐 فتح بالمتصفح", "#1D4ED8") {
+                                  closeMiniPlayer(); dlg.dismiss()
+                                  TurboPatchHelper.loadUrlInMainWebView(activity, item.url)
+                              })
+                          } else {
+                              actRow.addView(sBtn("📂 استعراض هذا القسم", "#1D4ED8") {
+                                  statusTv.text = "⏳ جاري جلب محتوى: ${item.title}..."
+                                  io.execute {
+                                      val sub = fetchAndParseUrl(item.url, baseOrigin)
+                                      activity.runOnUiThread {
+                                          if (!dlg.isShowing) return@runOnUiThread
+                                          allResults.clear(); allResults.addAll(sub); activeTab = "ALL"
+                                          statusTv.text = "📂 ${item.title} — ${sub.size} نتيجة"
+                                          renderResults()
+                                      }
+                                  }
+                              })
+                          }
+                          col.addView(actRow); card.addView(iv); card.addView(col); listBox.addView(card)
+                      }
+                  }
+
+                  listOf("ALL" to "الكل", "VID" to "فيديو", "CH" to "قنوات", "CAT" to "تصنيفات").forEach { (k, lbl) ->
+                      val b = TextView(activity).apply {
+                          text = lbl; setTextColor(Color.WHITE); textSize = 11.5f; setTypeface(null, Typeface.BOLD); gravity = Gravity.CENTER
+                          setPadding(dp(activity, 4), dp(activity, 6), dp(activity, 4), dp(activity, 6))
+                          layoutParams = LinearLayout.LayoutParams(0, -2, 1f).apply { setMargins(dp(activity, 2), 0, dp(activity, 2), 0) }
+                          setOnClickListener { activeTab = k; renderResults() }
+                      }
+                      tabBtns.add(k to b); tabsRow.addView(b)
+                  }
+                  val visToggle = TextView(activity).apply {
+                      text = "👁️ إخفاء ما زرته سابقاً: متوقف"; setTextColor(Color.parseColor("#94A3B8")); textSize = 11f
+                      setPadding(dp(activity, 4), dp(activity, 2), dp(activity, 4), dp(activity, 5))
+                      setOnClickListener {
+                          hideVisited = !hideVisited
+                          text = if (hideVisited) "👁️ إخفاء ما زرته سابقاً: مفعّل" else "👁️ إخفاء ما زرته سابقاً: متوقف"
+                          setTextColor(Color.parseColor(if (hideVisited) "#4ADE80" else "#94A3B8"))
+                          renderResults()
+                      }
+                  }
+                  root.addView(tabsRow); root.addView(visToggle); root.addView(statusTv)
+                  root.addView(ScrollView(activity).apply { layoutParams = LinearLayout.LayoutParams(-1, dp(activity, 360)); addView(listBox) })
+
+                  fun runSearch() {
+                      val q = queryEt.text?.toString()?.trim().orEmpty()
+                      if (q.isBlank()) { Toast.makeText(activity, "اكتب كلمة للبحث", Toast.LENGTH_SHORT).show(); return }
+                      statusTv.text = "⏳ جاري البحث عن «$q»..."
+                      listBox.removeAllViews()
+                      listBox.addView(ProgressBar(activity).apply { layoutParams = LinearLayout.LayoutParams(dp(activity, 32), dp(activity, 32)).apply { gravity = Gravity.CENTER_HORIZONTAL; topMargin = dp(activity, 32) } })
+                      io.execute {
+                          val res = executeSiteSearch(baseHost, baseOrigin, q)
+                          activity.runOnUiThread {
+                              if (!dlg.isShowing) return@runOnUiThread
+                              allResults.clear(); allResults.addAll(res)
+                              statusTv.text = "✅ وُجد ${res.size} نتيجة (بدون تكرار)"
+                              renderResults()
+                          }
+                      }
+                  }
+                  goBtn.setOnClickListener { runSearch() }
+                  queryEt.setOnEditorActionListener { _, actionId, _ -> if (actionId == EditorInfo.IME_ACTION_SEARCH) { runSearch(); true } else false }
+
+                  dlg.setOnDismissListener { closeMiniPlayer() }
+                  dlg.show()
+                  dlg.window?.setLayout((activity.resources.displayMetrics.widthPixels * 0.96).toInt(), ViewGroup.LayoutParams.WRAP_CONTENT)
+                  renderResults()
+              }
+
+              private fun executeSiteSearch(host: String, origin: String, query: String): List<SearchItem> {
+                  val enc = URLEncoder.encode(query, "UTF-8")
+                  if (host.contains("youtube.com") || host.contains("youtu.be")) {
+                      return searchYouTubeNewest(enc)
+                  }
+                  val candidates = listOf("$origin/search?q=$enc&sort=newest", "$origin/?s=$enc&orderby=date", "$origin/search/$enc/")
+                  val merged = mutableListOf<SearchItem>()
+                  for (u in candidates) {
+                      merged.addAll(fetchAndParseUrl(u, origin))
+                      if (merged.size >= 30) break
+                  }
+                  return deduplicate(merged)
+              }
+
+              private fun searchYouTubeNewest(encQuery: String): List<SearchItem> {
+                  val html = fetchHtml("https://m.youtube.com/results?search_query=$encQuery&sp=CAI%253D") ?: return emptyList()
+                  val out = mutableListOf<SearchItem>()
+                  val seen = HashSet<String>()
+                  val vidPat = Regex(""""videoId":"([A-Za-z0-9_-]{11})".{0,900}?"title":\{"runs":\[\{"text":"([^"]{2,160})"\}""", RegexOption.DOT_MATCHES_ALL)
+                  for (m in vidPat.findAll(html)) {
+                      val id = m.groupValues[1]; if (!seen.add("v:$id")) continue
+                      out.add(SearchItem(decodeJsonEsc(m.groupValues[2]), "https://m.youtube.com/watch?v=$id", "https://i.ytimg.com/vi/$id/mqdefault.jpg", "", Kind.VIDEO))
+                      if (out.size >= 30) break
+                  }
+                  val chPat = Regex(""""channelId":"(UC[A-Za-z0-9_-]{20,})".{0,400}?"title":\{"simpleText":"([^"]{2,100})"\}""", RegexOption.DOT_MATCHES_ALL)
+                  for (m in chPat.findAll(html)) {
+                      val cid = m.groupValues[1]; if (!seen.add("c:$cid")) continue
+                      out.add(SearchItem(decodeJsonEsc(m.groupValues[2]), "https://m.youtube.com/channel/$cid/videos", "", "", Kind.CHANNEL))
+                  }
+                  return deduplicate(out)
+              }
+
+              private fun fetchAndParseUrl(targetUrl: String, origin: String): List<SearchItem> {
+                  val html = fetchHtml(targetUrl) ?: return emptyList()
+                  val out = mutableListOf<SearchItem>()
+                  val aPat = Regex("""<a\b[^>]*href=["']([^"'#]+)["'][^>]*>(.*?)</a>""", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
+                  for (m in aPat.findAll(html)) {
+                      var href = m.groupValues[1].trim()
+                      if (href.startsWith("javascript:") || href.startsWith("mailto:")) continue
+                      if (href.startsWith("//")) href = "https:$href"
+                      else if (href.startsWith("/")) href = origin + href
+                      else if (!href.startsWith("http")) continue
+
+                      val inner = m.groupValues[2]
+                      val imgM = Regex("""(?:data-src|src)=["'](https?://[^"']+\.(?:jpg|jpeg|png|webp)[^"']*)["']""", RegexOption.IGNORE_CASE).find(inner)
+                      val thumb = imgM?.groupValues?.get(1).orEmpty()
+                      val titleAttr = Regex("""(?:title|aria-label)=["']([^"']{3,160})["']""", RegexOption.IGNORE_CASE).find(m.value)?.groupValues?.get(1).orEmpty()
+                      val innerText = inner.replace(Regex("<[^>]+>"), " ").replace(Regex("\\s+"), " ").trim()
+                      val title = (if (titleAttr.length >= 3) titleAttr else innerText).take(140)
+                      if (title.length < 3) continue
+                      val dur = Regex("""\b(\d{1,2}:\d{2}(?::\d{2})?)\b""").find(innerText)?.groupValues?.get(1).orEmpty()
+                      val hl = href.lowercase()
+                      val kind = when {
+                          Regex("/(channel|channels|user|profile|c/|@)", RegexOption.IGNORE_CASE).containsMatchIn(hl) -> Kind.CHANNEL
+                          Regex("/(tag|tags|category|categories|topic)/", RegexOption.IGNORE_CASE).containsMatchIn(hl) -> Kind.CATEGORY_TAG
+                          thumb.isNotBlank() || Regex("/(video|watch|view|v/|embed|article|post)", RegexOption.IGNORE_CASE).containsMatchIn(hl) -> Kind.VIDEO
+                          else -> continue
+                      }
+                      out.add(SearchItem(title, href, thumb, dur, kind))
+                      if (out.size >= 40) break
+                  }
+                  return deduplicate(out)
+              }
+
+              private fun deduplicate(raw: List<SearchItem>): List<SearchItem> {
+                  val seen = HashSet<String>()
+                  val out = mutableListOf<SearchItem>()
+                  for (it in raw) {
+                      val k = TurboDuplicateDetector.normalizeUrlKey(it.url)
+                      if (!seen.add(k)) continue
+                      it.visitedBefore = TurboDuplicateDetector.findMatchByUrl(it.url) != null
+                      out.add(it)
+                  }
+                  return out
+              }
+
+              @SuppressLint("SetJavaScriptEnabled", "ClickableViewAccessibility")
+              private fun openFloatingPreview(activity: Activity, pageUrl: String, title: String) {
+                  closeMiniPlayer()
+                  val root = activity.findViewById<ViewGroup>(android.R.id.content) ?: return
+                  var expanded = false
+                  val box = LinearLayout(activity).apply {
+                      orientation = LinearLayout.VERTICAL; elevation = dp(activity, 20).toFloat()
+                      background = GradientDrawable().apply { setColor(Color.parseColor("#11151E")); cornerRadius = dp(activity, 12).toFloat(); setStroke(dp(activity, 1), Color.parseColor("#A855F7")) }
+                      clipToOutline = true
+                  }
+                  val lp = FrameLayout.LayoutParams(dp(activity, 260), dp(activity, 195)).apply {
+                      gravity = Gravity.BOTTOM or Gravity.END; setMargins(dp(activity, 10), dp(activity, 10), dp(activity, 10), dp(activity, 60))
+                  }
+                  val hdr = LinearLayout(activity).apply {
+                      orientation = LinearLayout.HORIZONTAL; layoutDirection = View.LAYOUT_DIRECTION_RTL; gravity = Gravity.CENTER_VERTICAL
+                      setBackgroundColor(Color.parseColor("#1E1B2E")); setPadding(dp(activity, 8), dp(activity, 3), dp(activity, 6), dp(activity, 3))
+                  }
+                  hdr.addView(TextView(activity).apply { text = "▶️ $title"; setTextColor(Color.WHITE); textSize = 11f; maxLines = 1; ellipsize = TextUtils.TruncateAt.END; layoutParams = LinearLayout.LayoutParams(0, -2, 1f) })
+                  hdr.addView(TextView(activity).apply {
+                      text = "⤢"; setTextColor(Color.WHITE); textSize = 13f; setPadding(dp(activity, 6), dp(activity, 2), dp(activity, 6), dp(activity, 2))
+                      setOnClickListener { expanded = !expanded; lp.width = dp(activity, if (expanded) 340 else 260); lp.height = dp(activity, if (expanded) 250 else 195); box.layoutParams = lp }
+                  })
+                  hdr.addView(TextView(activity).apply {
+                      text = "✕"; setTextColor(Color.parseColor("#FCA5A5")); textSize = 14f; setPadding(dp(activity, 6), dp(activity, 2), dp(activity, 6), dp(activity, 2))
+                      setOnClickListener { closeMiniPlayer() }
+                  })
+                  var dx = 0f; var dy = 0f; var sx = 0f; var sy = 0f
+                  hdr.setOnTouchListener { _, ev ->
+                      when (ev.action) {
+                          MotionEvent.ACTION_DOWN -> { dx = ev.rawX; dy = ev.rawY; sx = box.translationX; sy = box.translationY; true }
+                          MotionEvent.ACTION_MOVE -> { box.translationX = sx + (ev.rawX - dx); box.translationY = sy + (ev.rawY - dy); true }
+                          else -> false
+                      }
+                  }
+                  val wv = WebView(activity).apply {
+                      layoutParams = LinearLayout.LayoutParams(-1, 0, 1f); setBackgroundColor(Color.BLACK); setLayerType(View.LAYER_TYPE_NONE, null)
+                      settings.apply {
+                          javaScriptEnabled = true; domStorageEnabled = true; mediaPlaybackRequiresUserGesture = false
+                          userAgentString = TurboNetworkSettings.DEFAULT_UA
+                          mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
+                      }
+                      webChromeClient = object : WebChromeClient() { override fun getDefaultVideoPoster(): Bitmap = Bitmap.createBitmap(1, 1, Bitmap.Config.ARGB_8888) }
+                      webViewClient = object : WebViewClient() {
+                          override fun onRenderProcessGone(view: WebView?, detail: RenderProcessGoneDetail?): Boolean { closeMiniPlayer(); return true }
+                      }
+                  }
+                  box.addView(hdr); box.addView(wv); root.addView(box, lp)
+                  miniPipBox = box; miniPipWv = wv
+                  wv.loadUrl(pageUrl)
+                  TurboDuplicateDetector.recordVisited(pageUrl, title)
+              }
+
+              fun closeMiniPlayer() {
+                  runCatching { miniPipWv?.stopLoading(); miniPipWv?.loadUrl("about:blank"); miniPipWv?.destroy() }
+                  runCatching { miniPipBox?.let { (it.parent as? ViewGroup)?.removeView(it) } }
+                  miniPipWv = null; miniPipBox = null
+              }
+
+              private fun fetchHtml(url: String): String? = runCatching {
+                  val c = TurboProDownloadManager.openConnection(url, TurboNetworkSettings.DEFAULT_UA, 9000)
+                  if (c.responseCode !in 200..299) { c.disconnect(); return@runCatching null }
+                  val buf = ByteArray(240_000); var got = 0
+                  c.inputStream.use { inp -> while (got < buf.size) { val n = inp.read(buf, got, buf.size - got); if (n <= 0) break; got += n } }
+                  c.disconnect()
+                  String(buf, 0, got, Charsets.UTF_8)
+              }.getOrNull()
+
+              private fun loadThumb(activity: Activity, iv: ImageView, url: String) {
+                  iv.tag = url; thumbCache.get(url)?.let { iv.setImageBitmap(it); return }
+                  io.execute {
+                      val bmp = runCatching {
+                          val c = TurboProDownloadManager.openConnection(url, TurboNetworkSettings.DEFAULT_UA, 3000)
+                          c.inputStream.use { BitmapFactory.decodeStream(it) }
+                      }.getOrNull()
+                      if (bmp != null) { thumbCache.put(url, bmp); activity.runOnUiThread { if (iv.tag == url) iv.setImageBitmap(bmp) } }
+                  }
+              }
+
+              private fun decodeJsonEsc(s: String): String = runCatching { JSONObject("""{"v":"$s"}""").getString("v") }.getOrDefault(s)
+              private fun dp(a: Activity, v: Int): Int = (v * a.resources.displayMetrics.density).toInt()
+          }
+          EOF
+
+          cat << 'EOF' > "$PKG/TurboPatchHelper.kt"
+          package com.turbodm.browser
+
+          import android.app.Activity
+          import android.graphics.Color
+          import android.graphics.Typeface
+          import android.graphics.drawable.GradientDrawable
+          import android.view.Gravity
+          import android.view.View
+          import android.view.ViewGroup
+          import android.webkit.WebView
+          import android.widget.HorizontalScrollView
+          import android.widget.LinearLayout
+          import android.widget.TextView
+          import android.widget.Toast
+          import java.lang.ref.WeakReference
+
+          object TurboPatchHelper {
+              private var mainWebViewRef: WeakReference<WebView>? = null
+              private var lastBackPressMs: Long = 0L
+              @Volatile var onExternalUrlOpen: ((String) -> Unit)? = null
+
+              fun attachMainWebView(activity: Activity, wv: WebView) {
+                  mainWebViewRef = WeakReference(wv)
+                  TurboProDownloadManager.init(activity)
+                  TurboNetworkSettings.applyConfiguredProxy(activity)
+
+                  wv.setLayerType(View.LAYER_TYPE_NONE, null)
+                  wv.isVerticalScrollBarEnabled = true
+                  wv.overScrollMode = View.OVER_SCROLL_IF_CONTENT_SCROLLS
+
+                  wv.setDownloadListener { url, userAgent, contentDisposition, mimeType, _ ->
+                      val fn = Regex("""filename\*?=(?:UTF-8''|")?([^";\r\n]+)""", RegexOption.IGNORE_CASE)
+                          .find(contentDisposition.orEmpty())?.groupValues?.get(1)?.trim()?.trim('"')
+                          .orEmpty().ifBlank { TurboProDownloadManager.guessFileName(url) }
+                      TurboProDownloadManager.enqueue(activity, fn, url, userAgent, mimeType.orEmpty())
+                      Toast.makeText(activity, "📥 بدأ التحميل: $fn", Toast.LENGTH_SHORT).show()
+                  }
+              }
+
+              fun loadUrlInMainWebView(activity: Activity, url: String) {
+                  val cb = onExternalUrlOpen
+                  if (cb != null) {
+                      cb.invoke(url)
+                      return
+                  }
+                  val wv = mainWebViewRef?.get() ?: findFirstWebView(activity.window.decorView)
+                  wv?.loadUrl(url)
+              }
+
+              fun installFixedActionRibbon(activity: Activity, parentContainer: ViewGroup, wv: WebView) {
+                  attachMainWebView(activity, wv)
+                  val tag = "turbodm_fixed_ribbon"
+                  if (parentContainer.findViewWithTag<View>(tag) != null) return
+
+                  val scroll = HorizontalScrollView(activity).apply {
+                      this.tag = tag
+                      isHorizontalScrollBarEnabled = false
+                      layoutDirection = View.LAYOUT_DIRECTION_RTL
+                      setBackgroundColor(Color.parseColor("#0F131C"))
+                      setPadding(dp(activity, 6), dp(activity, 5), dp(activity, 6), dp(activity, 5))
+                      layoutParams = LinearLayout.LayoutParams(-1, -2)
+                  }
+                  val row = LinearLayout(activity).apply {
+                      orientation = LinearLayout.HORIZONTAL
+                      layoutDirection = View.LAYOUT_DIRECTION_RTL
+                      gravity = Gravity.CENTER_VERTICAL
+                  }
+
+                  fun pill(label: String, bg: String, onClick: () -> Unit): TextView = TextView(activity).apply {
+                      text = label
+                      setTextColor(Color.WHITE)
+                      textSize = 11.5f
+                      setTypeface(null, Typeface.BOLD)
+                      setPadding(dp(activity, 10), dp(activity, 6), dp(activity, 10), dp(activity, 6))
+                      background = GradientDrawable().apply { setColor(Color.parseColor(bg)); cornerRadius = dp(activity, 8).toFloat() }
+                      layoutParams = LinearLayout.LayoutParams(-2, -2).apply { setMargins(dp(activity, 3), 0, dp(activity, 3), 0) }
+                      setOnClickListener { onClick() }
+                  }
+
+                  val dlBadgeBtn = pill("📥 التحميلات", "#16A34A") { TurboProDownloadManager.showManagerDialog(activity) }
+                  TurboProDownloadManager.onBadgeUpdated = { cnt ->
+                      dlBadgeBtn.text = if (cnt > 0) "📥 التحميلات ($cnt)" else "📥 التحميلات"
+                  }
+                  val initCnt = TurboProDownloadManager.activeCount()
+                  if (initCnt > 0) dlBadgeBtn.text = "📥 التحميلات ($initCnt)"
+
+                  row.addView(dlBadgeBtn)
+                  row.addView(pill("🔍 بحث الموقع", "#2563EB") { TurboSiteSearch.showSearchDialog(activity, wv.url.orEmpty()) })
+                  row.addView(pill("📦 التقاط الملفات", "#0D9488") { TurboLinkProbe.grabDirectFilesFromPage(activity, wv) })
+                  row.addView(pill("🩺 فحص الروابط", "#4F46E5") { TurboLinkProbe.showStandardLinkCheckerDialog(activity) })
+                  row.addView(pill("🔁 سجل التكرار", "#6D28D9") { TurboDuplicateDetector.showHistoryDialog(activity) })
+                  row.addView(pill("⚙ الشبكة", "#334155") { TurboNetworkSettings.showSettingsDialog(activity) })
+
+                  scroll.addView(row)
+                  parentContainer.addView(scroll, 0)
+              }
+
+              fun handleSmartBack(activity: Activity, wv: WebView?, homeLoader: () -> Unit): Boolean {
+                  if (wv != null && wv.canGoBack()) {
+                      val list = wv.copyBackForwardList()
+                      val curIdx = list.currentIndex
+                      val curUrl = list.getItemAtIndex(curIdx)?.url.orEmpty()
+                      var stepsBack = 1
+                      while (curIdx - stepsBack >= 0) {
+                          val prevUrl = list.getItemAtIndex(curIdx - stepsBack)?.url.orEmpty()
+                          val sameHostBase = prevUrl.substringAfter("://").substringBefore('/').removePrefix("m.").removePrefix("www.") ==
+                              curUrl.substringAfter("://").substringBefore('/').removePrefix("m.").removePrefix("www.")
+                          if (prevUrl == "about:blank" || (prevUrl == curUrl) || (sameHostBase && prevUrl.length < 30 && curUrl.length < 30)) {
+                              stepsBack++
+                          } else {
+                              break
+                          }
+                      }
+                      if (curIdx - stepsBack >= 0) {
+                          wv.goBackOrForward(-stepsBack)
+                          return true
+                      }
+                  }
+                  val cur = wv?.url.orEmpty()
+                  if (cur.startsWith("http")) {
+                      homeLoader()
+                      return true
+                  }
+                  val now = System.currentTimeMillis()
+                  if (now - lastBackPressMs < 2000L) {
+                      activity.finish()
+                  } else {
+                      lastBackPressMs = now
+                      Toast.makeText(activity, "اضغط رجوع مرة أخرى للخروج", Toast.LENGTH_SHORT).show()
+                  }
+                  return true
+              }
+
+              private fun findFirstWebView(v: View): WebView? {
+                  if (v is WebView) return v
+                  if (v is ViewGroup) {
+                      for (i in 0 until v.childCount) {
+                          findFirstWebView(v.getChildAt(i))?.let { return it }
+                      }
+                  }
+                  return null
+              }
+
+              private fun dp(a: Activity, v: Int): Int = (v * a.resources.displayMetrics.density).toInt()
+          }
+          EOF
+
+          cat << 'EOF' > "$PKG/MainActivity.kt"
+          package com.turbodm.browser
+
+          import android.annotation.SuppressLint
+          import android.app.Activity
+          import android.graphics.Color
+          import android.graphics.Typeface
+          import android.graphics.drawable.GradientDrawable
+          import android.os.Bundle
+          import android.view.Gravity
+          import android.view.View
+          import android.view.inputmethod.EditorInfo
+          import android.webkit.CookieManager
+          import android.webkit.RenderProcessGoneDetail
+          import android.webkit.WebChromeClient
+          import android.webkit.WebSettings
+          import android.webkit.WebView
+          import android.webkit.WebViewClient
+          import android.widget.EditText
+          import android.widget.FrameLayout
+          import android.widget.LinearLayout
+          import android.widget.ProgressBar
+          import android.widget.TextView
+
+          class MainActivity : Activity() {
+              private lateinit var webView: WebView
+              private lateinit var urlEt: EditText
+              private lateinit var progressBar: ProgressBar
+              private lateinit var homeGrid: LinearLayout
+              private lateinit var fullscreenContainer: FrameLayout
+              private var customView: View? = null
+              private var customViewCallback: WebChromeClient.CustomViewCallback? = null
+
+              @SuppressLint("SetJavaScriptEnabled")
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+
+                  val outerRoot = FrameLayout(this)
+
+                  val root = LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL
+                      setBackgroundColor(Color.parseColor("#0B0F17"))
+                      layoutParams = FrameLayout.LayoutParams(-1, -1)
+                  }
+
+                  val topBar = LinearLayout(this).apply {
+                      orientation = LinearLayout.HORIZONTAL
+                      gravity = Gravity.CENTER_VERTICAL
+                      setBackgroundColor(Color.parseColor("#131926"))
+                      setPadding(dp(8), dp(6), dp(8), dp(6))
+                  }
+                  val homeBtn = TextView(this).apply {
+                      text = "🏠"
+                      textSize = 16f
+                      setPadding(dp(8), dp(5), dp(8), dp(5))
+                      setOnClickListener { showHomeScreen() }
+                  }
+                  urlEt = EditText(this).apply {
+                      hint = "ابحث أو أدخل رابط الموقع..."
+                      setTextColor(Color.WHITE)
+                      setHintTextColor(Color.parseColor("#94A3B8"))
+                      textSize = 13f
+                      setSingleLine(true)
+                      imeOptions = EditorInfo.IME_ACTION_GO
+                      setPadding(dp(10), dp(7), dp(10), dp(7))
+                      background = GradientDrawable().apply {
+                          setColor(Color.parseColor("#1E2638"))
+                          cornerRadius = dp(9).toFloat()
+                      }
+                      layoutParams = LinearLayout.LayoutParams(0, -2, 1f).apply {
+                          setMargins(dp(4), 0, dp(4), 0)
+                      }
+                      setOnEditorActionListener { _, actionId, _ ->
+                          if (actionId == EditorInfo.IME_ACTION_GO || actionId == EditorInfo.IME_ACTION_SEARCH) {
+                              navigateInput(text?.toString().orEmpty())
+                              true
+                          } else false
+                      }
+                  }
+                  val goBtn = TextView(this).apply {
+                      text = "انتقال"
+                      setTextColor(Color.WHITE)
+                      textSize = 12f
+                      setTypeface(null, Typeface.BOLD)
+                      setPadding(dp(10), dp(7), dp(10), dp(7))
+                      background = GradientDrawable().apply {
+                          setColor(Color.parseColor("#2563EB"))
+                          cornerRadius = dp(8).toFloat()
+                      }
+                      setOnClickListener { navigateInput(urlEt.text?.toString().orEmpty()) }
+                  }
+                  topBar.addView(homeBtn)
+                  topBar.addView(urlEt)
+                  topBar.addView(goBtn)
+                  root.addView(topBar)
+
+                  progressBar = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
+                      max = 100
+                      visibility = View.GONE
+                      layoutParams = LinearLayout.LayoutParams(-1, dp(3))
+                  }
+                  root.addView(progressBar)
+
+                  val contentFrame = FrameLayout(this).apply {
+                      layoutParams = LinearLayout.LayoutParams(-1, 0, 1f)
+                  }
+
+                  webView = WebView(this).apply {
+                      layoutParams = FrameLayout.LayoutParams(-1, -1)
+                      settings.apply {
+                          javaScriptEnabled = true
+                          domStorageEnabled = true
+                          databaseEnabled = true
+                          userAgentString = TurboNetworkSettings.DEFAULT_UA
+                          useWideViewPort = true
+                          loadWithOverviewMode = true
+                          setSupportZoom(true)
+                          builtInZoomControls = true
+                          displayZoomControls = false
+                          mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
+                      }
+                      CookieManager.getInstance().setAcceptCookie(true)
+                      CookieManager.getInstance().setAcceptThirdPartyCookies(this, true)
+
+                      webChromeClient = object : WebChromeClient() {
+                          override fun onProgressChanged(view: WebView?, newProgress: Int) {
+                              progressBar.visibility = if (newProgress in 1..99) View.VISIBLE else View.GONE
+                              progressBar.progress = newProgress
+                          }
+
+                          override fun onShowCustomView(view: View?, callback: CustomViewCallback?) {
+                              if (customView != null) {
+                                  callback?.onCustomViewHidden()
+                                  return
+                              }
+                              customView = view
+                              customViewCallback = callback
+                              fullscreenContainer.addView(view, FrameLayout.LayoutParams(-1, -1))
+                              fullscreenContainer.visibility = View.VISIBLE
+                          }
+
+                          override fun onHideCustomView() {
+                              exitFullscreen()
+                          }
+                      }
+                      webViewClient = object : WebViewClient() {
+                          override fun onPageFinished(view: WebView?, url: String?) {
+                              val u = url.orEmpty()
+                              if (u.startsWith("http")) {
+                                  urlEt.setText(u)
+                                  TurboDuplicateDetector.recordVisited(u, view?.title.orEmpty())
+                              }
+                          }
+                          override fun onRenderProcessGone(view: WebView?, detail: RenderProcessGoneDetail?): Boolean {
+                              recreate()
+                              return true
+                          }
+                      }
+                  }
+                  contentFrame.addView(webView)
+
+                  homeGrid = buildSixSitesHome()
+                  contentFrame.addView(homeGrid)
+                  root.addView(contentFrame)
+
+                  TurboPatchHelper.onExternalUrlOpen = { u -> openUrl(u) }
+                  TurboPatchHelper.installFixedActionRibbon(this, root, webView)
+
+                  fullscreenContainer = FrameLayout(this).apply {
+                      setBackgroundColor(Color.BLACK)
+                      visibility = View.GONE
+                      layoutParams = FrameLayout.LayoutParams(-1, -1)
+                  }
+
+                  outerRoot.addView(root)
+                  outerRoot.addView(fullscreenContainer)
+                  setContentView(outerRoot)
+              }
+
+              private fun exitFullscreen() {
+                  customView?.let { fullscreenContainer.removeView(it) }
+                  customView = null
+                  customViewCallback?.onCustomViewHidden()
+                  customViewCallback = null
+                  fullscreenContainer.visibility = View.GONE
+              }
+
+              private fun buildSixSitesHome(): LinearLayout {
+                  val box = LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL
+                      gravity = Gravity.CENTER
+                      setBackgroundColor(Color.parseColor("#0B0F17"))
+                      setPadding(dp(16), dp(20), dp(16), dp(20))
+                      layoutParams = FrameLayout.LayoutParams(-1, -1)
+                  }
+                  box.addView(TextView(this).apply {
+                      text = "TurboDM Browser"
+                      setTextColor(Color.WHITE)
+                      textSize = 22f
+                      setTypeface(null, Typeface.BOLD)
+                      gravity = Gravity.CENTER
+                      setPadding(0, 0, 0, dp(18))
+                  })
+
+                  val sites = listOf(
+                      "🔍 DuckDuckGo" to "https://duckduckgo.com",
+                      "🌐 Google" to "https://www.google.com",
+                      "▶️ YouTube" to "https://m.youtube.com",
+                      "📚 Wikipedia" to "https://ar.m.wikipedia.org",
+                      "🗄 Internet Archive" to "https://archive.org",
+                      "⚽ Kooora" to "https://m.kooora.com"
+                  )
+                  for (i in sites.indices step 2) {
+                      val row = LinearLayout(this).apply {
+                          orientation = LinearLayout.HORIZONTAL
+                          layoutDirection = View.LAYOUT_DIRECTION_RTL
+                          layoutParams = LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(10) }
+                      }
+                      for (j in 0..1) {
+                          val (label, link) = sites[i + j]
+                          row.addView(TextView(this).apply {
+                              text = label
+                              setTextColor(Color.WHITE)
+                              textSize = 14f
+                              setTypeface(null, Typeface.BOLD)
+                              gravity = Gravity.CENTER
+                              setPadding(dp(10), dp(18), dp(10), dp(18))
+                              background = GradientDrawable().apply {
+                                  setColor(Color.parseColor("#182032"))
+                                  cornerRadius = dp(12).toFloat()
+                                  setStroke(dp(1), Color.parseColor("#2A3650"))
+                              }
+                              layoutParams = LinearLayout.LayoutParams(0, -2, 1f).apply {
+                                  setMargins(dp(5), 0, dp(5), 0)
+                              }
+                              setOnClickListener { openUrl(link) }
+                          })
+                      }
+                      box.addView(row)
+                  }
+                  return box
+              }
+
+              private fun navigateInput(raw: String) {
+                  val q = raw.trim()
+                  if (q.isBlank()) return
+                  val target = when {
+                      q.startsWith("http://") || q.startsWith("https://") -> q
+                      q.contains(".") && !q.contains(" ") -> "https://$q"
+                      else -> "https://duckduckgo.com/?q=${java.net.URLEncoder.encode(q, "UTF-8")}"
+                  }
+                  openUrl(target)
+              }
+
+              private fun openUrl(url: String) {
+                  homeGrid.visibility = View.GONE
+                  webView.visibility = View.VISIBLE
+                  urlEt.setText(url)
+                  webView.loadUrl(url)
+              }
+
+              private fun showHomeScreen() {
+                  webView.stopLoading()
+                  webView.loadUrl("about:blank")
+                  urlEt.setText("")
+                  homeGrid.visibility = View.VISIBLE
+              }
+
+              @Deprecated("Deprecated in Java")
+              override fun onBackPressed() {
+                  if (customView != null) {
+                      exitFullscreen()
+                      return
+                  }
+                  if (homeGrid.visibility == View.VISIBLE) {
+                      TurboPatchHelper.handleSmartBack(this, null) { showHomeScreen() }
+                  } else {
+                      TurboPatchHelper.handleSmartBack(this, webView) { showHomeScreen() }
+                  }
+              }
+
+              private fun dp(v: Int): Int = (v * resources.displayMetrics.density).toInt()
+          }
+          EOF
+
+      - name: Build Debug APK
+        run: gradle assembleDebug --stacktrace
+
+      - name: Upload TurboDM APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: TurboDM-v2.0-debug
+          path: app/build/outputs/apk/debug/*.apk
